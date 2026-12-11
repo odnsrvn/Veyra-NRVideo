@@ -216,6 +216,7 @@ void logFrameFlow(const diagnostics::FrameFlowMetrics& m,const char* state){
 EngineController::EngineController()
     : hdmiBitstream_(std::make_shared<sink::HdmiBitstreamOutput>(sink::setBitstreamRenderEndpoint)) {
     virtualCamera_->setOverlays(&captureOverlays_);
+    if(GetEnvironmentVariableW(L"VEYRA_STEREO",nullptr,0))stereo_->start(stereo::StereoSettings::load()); // Veyra 3D fork
     recorder_->setOverlays(&captureOverlays_);
     replay_->setOverlays(&captureOverlays_);
     watchdog_=std::make_unique<EngineWatchdog>([this](uint64_t stalledMs,bool captureDriver){noteEngineHang(stalledMs,captureDriver);});

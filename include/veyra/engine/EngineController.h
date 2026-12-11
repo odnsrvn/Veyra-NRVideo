@@ -39,6 +39,7 @@
 #include "veyra/engine/ExportOptions.h"
 #include "veyra/engine/LiveRecorder.h"
 #include "veyra/engine/VirtualCamera.h"
+#include "veyra/stereo/StereoCapture.h" // Veyra 3D fork
 #include "veyra/engine/GpuOverlay.h"
 #include "veyra/engine/ScreenTextCapture.h"
 #include "veyra/engine/ConsoleAimReadback.h"
@@ -486,7 +487,10 @@ private:
     PresentCaptureFanout recordingCaptures_{*recorder_,*replay_};
     std::unique_ptr<VirtualCamera> virtualCamera_=std::make_unique<VirtualCamera>();
     std::unique_ptr<ScreenTextCapture> screenText_=std::make_unique<ScreenTextCapture>();
-    PresentCaptureFanout outputCaptures_{*virtualCamera_,*screenText_};
+    PresentCaptureFanout cameraAndText_{*virtualCamera_,*screenText_};
+    // Veyra 3D fork: the stereo stream takes every presented frame beside the virtual camera.
+    std::unique_ptr<stereo::StereoCapture> stereo_=std::make_unique<stereo::StereoCapture>();
+    PresentCaptureFanout outputCaptures_{cameraAndText_,*stereo_};
     ConsoleAimReadback aimReadback_;
     PresentCaptureFanout observedCaptures_{outputCaptures_,aimReadback_};
     PresentCaptureFanout captures_{recordingCaptures_,observedCaptures_};
