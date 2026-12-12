@@ -692,16 +692,24 @@ static void startVeyra3D(veyra::ui::QmlPlayerBridge& b) {
                 if (why != last) veyra::log::info("veyra3d", "DLSS 5 not available yet: " + (last = why).toStdString());
             }
         }
-        // Capture card: an Elgato first, else the first real (non-virtual) card.
+        // Capture card: the Elgato only. Never fall back to another device (a laptop webcam
+        // looks like a capture device); wait until the card is connected, then open it.
         if (b.running() || b.openingSource() || b.captureQueryBusy()) return;
         QString card;
         for (const auto& v : b.captureDevices()) {
             const auto d = v.toMap();
-            if (d.value("virtual").toBool()) continue;
-            if (card.isEmpty() || d.value("label").toString().contains(QStringLiteral("Elgato"), Qt::CaseInsensitive))
+            if (!d.value("virtual").toBool() && d.value("label").toString().contains(QStringLiteral("Elgato"), Qt::CaseInsensitive))
                 card = d.value("id").toString();
         }
-        if (card.isEmpty()) { b.refreshCaptureDevices(); return; }
+        static bool waiting = false;
+        if (card.isEmpty()) {
+            if (!waiting) veyra::log::info("veyra3d", "waiting for the Elgato capture card (not connected)");
+            waiting = true;
+            b.refreshCaptureDevices();
+            return;
+        }
+        if (waiting) veyra::log::info("veyra3d", "Elgato capture card connected");
+        waiting = false;
         if (b.captureDeviceId() != card) { b.setCaptureDeviceId(card); return; }
         // Format: 4K (shrunk to the eye size later, which is sharper than a smaller capture),
         // else Veyra's low-latency plan, else whatever the card offers.

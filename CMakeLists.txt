@@ -2146,7 +2146,7 @@ add_executable(veyra_sr_reconstruction_tests tests/integration/SrReconstructionT
   # Veyra 3D fork (docs/STEREO_FORK.md): live 2D -> stereo 3D output for Sunshine.
   target_sources(veyra_engine PRIVATE src/stereo/StereoCapture.cpp src/stereo/SunshineHost.cpp)
   target_include_directories(veyra_engine PRIVATE "${VEYRA_ORT_DML_ROOT}/ort/build/native/include" "${VEYRA_ORT_DML_ROOT}/dml/include")
-  foreach(stage Prep Stats Depth Upsample Splat Resolve)
+  foreach(stage Prep Stats Depth Upsample Splat Resolve FlowInput Motion Memory)
     string(TOLOWER "${stage}" lower)
     veyra_add_compute_shader(veyra_shader_stereo_${lower} Stereo${stage})
     add_dependencies(veyra_engine veyra_shader_stereo_${lower})

@@ -27,8 +27,15 @@ worker thread:
    cleanly. On steep depth edges pixels snap to the near or far side (no flying pixels), and the
    background's first pixels beside the edge, which carry the character's soft edge colour, are
    left out (no faint outline). Flat regions (HUD) stay on the screen plane and on top.
-7. `StereoResolve`: colour for each eye pixel; uncovered gaps (background the character hid) are
-   filled by mirroring the background beside them, never the character. Full side-by-side output.
+7. Background memory: the stage's own NVIDIA optical flow between the frames it processes
+   (`StereoFlowInput`, half eye resolution), how the background moved (`StereoMotion`: behind a
+   character the flow measures the character, so there the nearest background flow is used), and a
+   memory of background colour and depth that moves with it and keeps what is hidden behind nearer
+   things for up to 1.5 s (`StereoMemory`). Without NVIDIA optical flow it is off.
+8. `StereoResolve`: colour for each eye pixel; uncovered gaps (background the character hid) are
+   filled from the background memory where it saw that background and it still matches the
+   background beside the gap now (fades, flashes and lighting changes make it stale), otherwise by
+   mirroring the background beside them, never the character. Full side-by-side output.
 
 Output: `VeyraStereoFrame0..2` (R8G8B8A8, 2 x eye width by eye height) and `VeyraStereoFence`,
 whose value n is the last finished frame, stored in texture `n % 3`. Sunshine's `veyra` backend
@@ -46,7 +53,7 @@ rest of the GPU stays with DLSS 5 neural rendering (NR), which runs before it.
   `runtime\experimental\nr-original\nvngx_dlssnr.dll`).
 - One click: start `veyra_qml_ui.exe --veyra3d` (a desktop shortcut). It turns the 3D output on,
   keeps one NR layer on "RTX 50 · NVIDIA original" with NVIDIA optical flow, and connects the
-  capture card (an Elgato first) in native 4K60 (Veyra's "4K supersample" plan, else its
+  Elgato capture card only (never a webcam; it waits until the card is connected) in native 4K60 (Veyra's "4K supersample" plan, else its
   low-latency plan); the 3D stage shrinks it to the eye size. Set the PS5 to output 2160p. A 2 s tick retries each
   step, so the card can be plugged in later and a dropped capture reconnects.
 - Without the switch, `VEYRA_STEREO=1` turns on only the 3D output.
@@ -101,7 +108,7 @@ Upstream files changed only to register it:
 
 | File | Change |
 | --- | --- |
-| `CMakeLists.txt` | stereo sources, ORT/DirectML include dirs, six `veyra_shader_stereo_*` targets (after `veyra_shader_virtual_camera_nv12`) |
+| `CMakeLists.txt` | stereo sources, ORT/DirectML include dirs, nine `veyra_shader_stereo_*` targets (after `veyra_shader_virtual_camera_nv12`) |
 | `include/veyra/engine/EngineController.h` | include `StereoCapture.h`; `stereo_` member; `outputCaptures_` now fans out to `cameraAndText_` and `stereo_` |
 | `src/engine/EngineController.cpp` | constructor: start `stereo_` when `VEYRA_STEREO` is set |
 | `apps/veyra-qml/main.cpp` | `--veyra3d` switch and `startVeyra3D()` (sets `VEYRA_STEREO`, NR layer, capture card) |

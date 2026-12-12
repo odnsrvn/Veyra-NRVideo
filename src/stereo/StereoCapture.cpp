@@ -2,6 +2,7 @@
 #include "veyra/stereo/StereoCapture.h"
 #include "veyra/pipeline/GpuPassUtils.h"
 #include "veyra/Log.h"
+#include "veyra/ngx/NvOfSession.h"
 #include "SunshineHost.h"
 #include <DirectML.h>
 #include <dml_provider_factory.h>
@@ -92,6 +93,8 @@ struct Job {unsigned slot;ComPtr<ID3D12Fence> fence;uint64_t value;};
 
 // Everything on the stereo queue; built and used by the worker thread only.
 struct Gpu {
+    // First member, so it is destroyed last: NVOF must outlive the textures registered with it.
+    std::unique_ptr<ngx::NvOfSession> nvof;
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12GraphicsCommandList> list;
     ComPtr<ID3D12Fence> shared;
@@ -99,7 +102,14 @@ struct Gpu {
     std::array<HANDLE,kOut+1> handles{};
     ComPtr<ID3D12Resource> tensorIn,tensorOut,state,luma,lumaPrev,guide,depth,depthPrev,depthFull,zbuf,sbs;
     ComPtr<ID3D12QueryHeap> timer;ComPtr<ID3D12Resource> timerRead;double tickMs=0;
-    ComputePass prep,stats,depthPass,upsample,splat,resolve;
+    ComputePass prep,stats,depthPass,upsample,splat,resolve,flowInput,motion,memory;
+    // Background memory (fills uncovered gaps with background seen earlier): our own NVIDIA
+    // optical flow between the frames this stage processes, at half eye resolution.
+    ComPtr<ID3D12Resource> flowA,flowB,flowRaw,flowCost,bgFlow;
+    std::array<ComPtr<ID3D12Resource>,2> memColor,memDepth;
+    ComPtr<ID3D12Fence> flowInFence,flowOutFence;uint64_t flowInValue=0,flowFrames=0;
+    uint32_t flowW=0,flowH=0,gridW=0,gridH=0;
+    bool flowOn=false;
     pipeline::StateTracker states;
     ComPtr<IDMLDevice> dml;
     OrtSession* session=nullptr;OrtIoBinding* binding=nullptr;OrtRunOptions* run=nullptr;OrtMemoryInfo* mem=nullptr;
@@ -107,6 +117,7 @@ struct Gpu {
     uint32_t eyeW=0,eyeH=0,depthW=0,depthH=0;
     uint64_t frame=0;
     ~Gpu(){
+        if(nvof&&nvof->initialized()){Status st=Status::Ok;nvof->unregisterAll(st);} // before the textures go
         auto& o=Ort::get();if(!o.api)return;
         if(binding)o.api->ReleaseIoBinding(binding);
         if(in)o.api->ReleaseValue(in);
@@ -200,8 +211,32 @@ bool StereoCapture::State::build(Gpu& g,const StereoSettings& cfg){
     };
     if(!pass(g.prep,"StereoPrep.dxil",1,3,8)||!pass(g.stats,"StereoStats.dxil",1,2,8)||
        !pass(g.depthPass,"StereoDepth.dxil",3,3,8)||!pass(g.upsample,"StereoUpsample.dxil",3,2,8)||
-       !pass(g.splat,"StereoSplat.dxil",1,2,24)||!pass(g.resolve,"StereoResolve.dxil",1,2,8)){
+       !pass(g.splat,"StereoSplat.dxil",1,2,24)||!pass(g.resolve,"StereoResolve.dxil",3,2,8)||
+       !pass(g.flowInput,"StereoFlowInput.dxil",1,1,8)||!pass(g.motion,"StereoMotion.dxil",2,1,8)||
+       !pass(g.memory,"StereoMemory.dxil",5,3,8)){
         fail(L"3D: shaders missing",std::format("stereo shaders failed to load from {}",narrow(runtime::shaderDirectory().wstring())));return false;
+    }
+    // Background memory. Without NVIDIA optical flow, gaps keep the mirrored fill.
+    g.flowW=g.eyeW/2&~1u;g.flowH=g.eyeH/2&~1u;
+    for(auto& t:g.memColor)t=pipeline::makeTexture(d,g.eyeW,g.eyeH,DXGI_FORMAT_R8G8B8A8_UNORM,true);
+    for(auto& t:g.memDepth)t=pipeline::makeTexture(d,g.eyeW,g.eyeH,DXGI_FORMAT_R16G16_FLOAT,true);
+    {
+        Status st=Status::Ok;
+        g.nvof=std::make_unique<ngx::NvOfSession>();
+        g.flowA=pipeline::makeTexture(d,g.flowW,g.flowH,DXGI_FORMAT_B8G8R8A8_UNORM,true);
+        g.flowB=pipeline::makeTexture(d,g.flowW,g.flowH,DXGI_FORMAT_B8G8R8A8_UNORM,true);
+        if(g.nvof->prepare(d,g.flowW,g.flowH,4,st,true)){
+            g.gridW=g.nvof->gridWidth();g.gridH=g.nvof->gridHeight();
+            g.flowRaw=pipeline::makeTexture(d,g.gridW,g.gridH,DXGI_FORMAT_R16G16_SINT,false);
+            g.flowCost=pipeline::makeTexture(d,g.gridW,g.gridH,DXGI_FORMAT_R8_UINT,false);
+            g.bgFlow=pipeline::makeTexture(d,g.gridW,g.gridH,DXGI_FORMAT_R16G16_FLOAT,true);
+            ngx::NvOfSession::Desc nd{};nd.width=g.flowW;nd.height=g.flowH;nd.quality=1;nd.gridSize=g.nvof->caps().selectedGrid;
+            g.flowOn=SUCCEEDED(d->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&g.flowInFence)))&&
+                     SUCCEEDED(d->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&g.flowOutFence)))&&
+                     (nd.inFence=g.flowInFence.Get(),nd.outFence=g.flowOutFence.Get(),
+                      g.nvof->initialize(d,g.flowA.Get(),g.flowB.Get(),g.flowRaw.Get(),g.flowCost.Get(),nd,st));
+        }
+        if(!g.flowOn)log::warn("stereo","NVIDIA optical flow unavailable: gaps use the mirrored fill only");
     }
     // GPU time of each frame's stereo work.
     D3D12_QUERY_HEAP_DESC qh{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,2*kSlots};
@@ -240,7 +275,8 @@ bool StereoCapture::State::build(Gpu& g,const StereoSettings& cfg){
     if(!ok){fail(L"3D: depth model could not start",std::format("{} (model {})",o.error,narrow(model.wstring())));return false;}
     std::wstring why;
     if(!sunshine.start(why))log::warn("stereo",narrow(why));
-    log::info("stereo",std::format("ready: out {}x{} depth {}x{} on own queue; shared {}",2*g.eyeW,g.eyeH,g.depthW,g.depthH,narrow(kFenceName)));
+    log::info("stereo",std::format("ready: out {}x{} depth {}x{} on own queue; shared {}; background memory {} (flow {}x{} grid {}x{})",
+        2*g.eyeW,g.eyeH,g.depthW,g.depthH,narrow(kFenceName),g.flowOn?"on":"off",g.flowW,g.flowH,g.gridW,g.gridH));
     return true;
 }
 
@@ -276,15 +312,35 @@ bool StereoCapture::State::process(Gpu& g,const Job& job,const StereoSettings& c
     st.transition(L.Get(),g.guide.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     {const float c[8]={f(g.depthW),f(g.depthH),f(s.hdrMode),0,0,0,0,0};
      g.prep.bind(L.Get(),c,table(g.prep,4,0),table(g.prep,4,1));L->Dispatch(groups(g.depthW,8),groups(g.depthH,8),1);}
+    // This frame at half size for the optical flow, into whichever input holds the older frame.
+    const bool flowWritesA=(g.flowFrames&1)!=0;
+    if(g.flowOn){
+        ID3D12Resource* in=flowWritesA?g.flowA.Get():g.flowB.Get();
+        pipeline::makeSrv(d,s.color.Get(),s.format,srv(g.flowInput,2,0));
+        pipeline::makeUav(d,in,DXGI_FORMAT_B8G8R8A8_UNORM,srv(g.flowInput,2,1));
+        st.transition(L.Get(),in,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const float c[8]={f(g.flowW),f(g.flowH),f(s.hdrMode),0,0,0,0,0};
+        g.flowInput.bind(L.Get(),c,table(g.flowInput,2,0),table(g.flowInput,2,1));L->Dispatch(groups(g.flowW,16),groups(g.flowH,8),1);
+        st.transition(L.Get(),in,D3D12_RESOURCE_STATE_COMMON);
+    }
     st.transition(L.Get(),s.color.Get(),D3D12_RESOURCE_STATE_COMMON);
     L->Close();
     g.queue->Wait(job.fence.Get(),job.value); // the presenter's copy into this slot
     ID3D12CommandList* lists[]={L.Get()};g.queue->ExecuteCommandLists(1,lists);
+    // Flow from the previous frame to this one, on the optical-flow engine while the depth model runs.
+    bool haveFlow=false;
+    if(g.flowOn){
+        g.queue->Signal(g.flowInFence.Get(),++g.flowInValue);
+        Status fs=Status::Ok;
+        haveFlow=g.flowFrames>0&&g.nvof->execute(g.flowInValue,fs,flowWritesA); // swap: A holds this frame
+        ++g.flowFrames;
+    }
 
     // Depth, on the same queue.
     if(!o.check(o.api->RunWithBinding(g.session,g.run,g.binding),"RunWithBinding")){fail(L"3D: depth model failed",o.error);return false;}
 
-    // List 2: range, depth map, both eyes.
+    // List 2: range, depth map, background memory, both eyes.
+    if(haveFlow)g.queue->Wait(g.flowOutFence.Get(),g.nvof->nextOutValue()-1);
     L->Reset(s.alloc.Get(),nullptr);
     const uint64_t n=++g.frame;
     ID3D12Resource* target=g.out[n%kOut].Get();
@@ -305,9 +361,26 @@ bool StereoCapture::State::process(Gpu& g,const Job& job,const StereoSettings& c
     pipeline::makeSrv(d,g.depthFull.Get(),DXGI_FORMAT_R16_FLOAT,srv(g.splat,3,0));
     pipeline::makeUav(d,g.zbuf.Get(),DXGI_FORMAT_R32_UINT,srv(g.splat,3,1));
     bufferUav(d,g.state.Get(),64,srv(g.splat,3,2));
-    pipeline::makeSrv(d,s.color.Get(),s.format,srv(g.resolve,3,0));
-    pipeline::makeUav(d,g.zbuf.Get(),DXGI_FORMAT_R32_UINT,srv(g.resolve,3,1));
-    pipeline::makeUav(d,g.sbs.Get(),DXGI_FORMAT_R8G8B8A8_UNORM,srv(g.resolve,3,2));
+    const unsigned mem=unsigned(n&1),memPrev=mem^1u;
+    pipeline::makeSrv(d,s.color.Get(),s.format,srv(g.resolve,5,0));
+    pipeline::makeSrv(d,g.memColor[mem].Get(),DXGI_FORMAT_R8G8B8A8_UNORM,srv(g.resolve,5,1));
+    pipeline::makeSrv(d,g.memDepth[mem].Get(),DXGI_FORMAT_R16G16_FLOAT,srv(g.resolve,5,2));
+    pipeline::makeUav(d,g.zbuf.Get(),DXGI_FORMAT_R32_UINT,srv(g.resolve,5,3));
+    pipeline::makeUav(d,g.sbs.Get(),DXGI_FORMAT_R8G8B8A8_UNORM,srv(g.resolve,5,4));
+    if(g.flowOn){
+        pipeline::makeSrv(d,g.flowRaw.Get(),DXGI_FORMAT_R16G16_SINT,srv(g.motion,3,0));
+        pipeline::makeSrv(d,g.depth.Get(),DXGI_FORMAT_R16_FLOAT,srv(g.motion,3,1));
+        pipeline::makeUav(d,g.bgFlow.Get(),DXGI_FORMAT_R16G16_FLOAT,srv(g.motion,3,2));
+        pipeline::makeSrv(d,s.color.Get(),s.format,srv(g.memory,8,0));
+        pipeline::makeSrv(d,g.depthFull.Get(),DXGI_FORMAT_R16_FLOAT,srv(g.memory,8,1));
+        pipeline::makeSrv(d,g.bgFlow.Get(),DXGI_FORMAT_R16G16_FLOAT,srv(g.memory,8,2));
+        pipeline::makeSrv(d,g.memColor[memPrev].Get(),DXGI_FORMAT_R8G8B8A8_UNORM,srv(g.memory,8,3));
+        pipeline::makeSrv(d,g.memDepth[memPrev].Get(),DXGI_FORMAT_R16G16_FLOAT,srv(g.memory,8,4));
+        pipeline::makeUav(d,g.memColor[mem].Get(),DXGI_FORMAT_R8G8B8A8_UNORM,srv(g.memory,8,5));
+        pipeline::makeUav(d,g.memDepth[mem].Get(),DXGI_FORMAT_R16G16_FLOAT,srv(g.memory,8,6));
+        bufferUav(d,g.state.Get(),64,srv(g.memory,8,7));
+    }
+    constexpr float kMemoryFrames=45; // remembered background is trusted for 1.5 s at 30 fps
 
     st.transition(L.Get(),g.luma.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     {const float c[8]={f(g.depthW),f(g.depthH),.12f,.05f,.12f,0,0,0}; // range ease, median ease, cut luma step
@@ -328,6 +401,25 @@ bool StereoCapture::State::process(Gpu& g,const Job& job,const StereoSettings& c
      g.upsample.bind(L.Get(),c,table(g.upsample,5,0),table(g.upsample,5,3));L->Dispatch(groups(g.eyeW,16),groups(g.eyeH,8),1);}
     st.transition(L.Get(),g.depthFull.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     st.uavBarrier(L.Get(),g.zbuf.Get());
+    // Background memory: how the background moved, then remember what is behind things.
+    if(g.flowOn){
+        if(haveFlow){
+            st.transition(L.Get(),g.flowRaw.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            st.transition(L.Get(),g.bgFlow.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            const float c[8]={f(g.gridW),f(g.gridH),float(g.eyeW)/float(g.flowW),0,f(g.depthW),f(g.depthH),0,0};
+            g.motion.bind(L.Get(),c,table(g.motion,3,0),table(g.motion,3,2));L->Dispatch(groups(g.gridW,8),groups(g.gridH,8),1);
+            st.transition(L.Get(),g.flowRaw.Get(),D3D12_RESOURCE_STATE_COMMON);
+        }
+        st.transition(L.Get(),g.bgFlow.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        st.transition(L.Get(),g.memColor[memPrev].Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        st.transition(L.Get(),g.memDepth[memPrev].Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        st.transition(L.Get(),g.memColor[mem].Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        st.transition(L.Get(),g.memDepth[mem].Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const float c[8]={f(g.eyeW),f(g.eyeH),f(s.hdrMode),f(uint32_t(!haveFlow)),kMemoryFrames,0,0,0};
+        g.memory.bind(L.Get(),c,table(g.memory,8,0),table(g.memory,8,5));L->Dispatch(groups(g.eyeW,16),groups(g.eyeH,8),1);
+        st.transition(L.Get(),g.memColor[mem].Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        st.transition(L.Get(),g.memDepth[mem].Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
     // Both eyes: forward warp with a depth test, then colour and background gap fill.
     {float c[24]={f(g.eyeW),f(g.eyeH),f(s.hdrMode),f(uint32_t(cfg.swapEyes)),cfg.strength,cfg.convergence,.01f,f(std::min(cfg.flatCount,4u))};
      for(unsigned i=0;i<4;++i)for(unsigned k=0;k<4;++k)c[8+4*i+k]=cfg.flat[i][k];
@@ -335,8 +427,8 @@ bool StereoCapture::State::process(Gpu& g,const Job& job,const StereoSettings& c
     st.uavBarrier(L.Get(),g.zbuf.Get());
     st.transition(L.Get(),g.sbs.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     {const uint32_t radius=uint32_t(cfg.strength*float(g.eyeW))+2; // widest gap: the full disparity range
-     const float c[8]={f(g.eyeW),f(g.eyeH),f(s.hdrMode),f(radius),0,0,0,0};
-     g.resolve.bind(L.Get(),c,table(g.resolve,3,0),table(g.resolve,3,1));L->Dispatch(groups(2*g.eyeW,16),groups(g.eyeH,8),1);}
+     const float c[8]={f(g.eyeW),f(g.eyeH),f(s.hdrMode),f(radius),f(uint32_t(g.flowOn)),kMemoryFrames,0,0};
+     g.resolve.bind(L.Get(),c,table(g.resolve,5,0),table(g.resolve,5,3));L->Dispatch(groups(2*g.eyeW,16),groups(g.eyeH,8),1);}
     st.transition(L.Get(),g.sbs.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE);
     st.transition(L.Get(),target,D3D12_RESOURCE_STATE_COPY_DEST);
     L->CopyResource(target,g.sbs.Get());
