@@ -20,7 +20,10 @@ std::filesystem::path configFile(){
         std::ofstream out(file);
         out<<"# Written by Veyra 3D. capture = veyra streams Veyra's stereo output.\n"
              "capture = veyra\n"
-             "sunshine_name = Veyra 3D\n";
+             "sunshine_name = Veyra 3D\n"
+             "# Vision Pro: HEVC Main (8-bit) only; AV1 and 10-bit failed to decode in Moonlight on the headset.\n"
+             "av1_mode = 1\n"
+             "hevc_mode = 2\n";
     }
     return file;
 }
