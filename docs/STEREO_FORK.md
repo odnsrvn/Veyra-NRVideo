@@ -39,7 +39,8 @@ rest of the GPU stays with DLSS 5 neural rendering (NR), which runs before it.
   `runtime\experimental\nr-original\nvngx_dlssnr.dll`).
 - One click: start `veyra_qml_ui.exe --veyra3d` (a desktop shortcut). It turns the 3D output on,
   keeps one NR layer on "RTX 50 · NVIDIA original" with NVIDIA optical flow, and connects the
-  capture card (an Elgato first) with Veyra's own low-latency format plan. A 2 s tick retries each
+  capture card (an Elgato first) in native 4K60 (Veyra's "4K supersample" plan, else its
+  low-latency plan); the 3D stage shrinks it to the eye size. Set the PS5 to output 2160p. A 2 s tick retries each
   step, so the card can be plugged in later and a dropped capture reconnects.
 - Without the switch, `VEYRA_STEREO=1` turns on only the 3D output.
 - Settings: `stereo.ini` beside the executable or in `%LOCALAPPDATA%\Veyra`:
@@ -83,6 +84,7 @@ flat = 0.01,0.76,0.17,0.22   ; up to four x,y,w,h regions kept flat (minimap etc
 | RTX 5090 Laptop (XG Mobile, PCIe 4.0 x4), Depth Anything V2 Small, 3D only | 8 ms GPU per frame |
 | Depth Anything 3 Mono Large 504x280 on DirectML, model alone | 20 ms (TensorRT: 17.5 ms, not worth ~1.5 GB of runtime) |
 | Elgato 4K X (2560x1440@60 capture) + DLSS 5 NR + 3D, `--veyra3d` | capture 60 fps, NR 10 ms p95, 3D 28-30 fps into Sunshine |
+| Elgato 4K X at native 3840x2160@60 NV12, GTA VI (30 fps), NR + 3D | 30 fps end to end, 3D 19 ms, capture to present 6 ms p95 |
 | Vision Pro / Moonlight | not yet |
 
 ## Upstream files touched (keep this list complete)

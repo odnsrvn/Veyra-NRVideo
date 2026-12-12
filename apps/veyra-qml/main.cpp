@@ -665,7 +665,7 @@ void __cdecl fatalInvalidParameterHandler(const wchar_t*, const wchar_t*, const 
 
 // Veyra 3D one-click start (--veyra3d, see docs/STEREO_FORK.md). Turns on the
 // stereo output for Sunshine, keeps one DLSS 5 NR layer on the NVIDIA original
-// runtime, and connects the capture card with Veyra's own low-latency plan. A 2 s
+// runtime, and connects the capture card in 4K (Veyra's supersample plan, else its low-latency plan). A 2 s
 // tick retries each step until it holds, so the card can be plugged in at any time
 // and a dropped capture reconnects by itself.
 static void startVeyra3D(veyra::ui::QmlPlayerBridge& b) {
@@ -703,15 +703,20 @@ static void startVeyra3D(veyra::ui::QmlPlayerBridge& b) {
         }
         if (card.isEmpty()) { b.refreshCaptureDevices(); return; }
         if (b.captureDeviceId() != card) { b.setCaptureDeviceId(card); return; }
-        if (b.captureFormatKey().isEmpty()) {
-            QVariantMap pick;
-            for (const auto& v : b.captureAutoAdapt(0).value("plans").toList()) {
-                const auto p = v.toMap();
-                if (!p.value("available").toBool()) continue;
-                if (pick.isEmpty() || p.value("id").toString() == QLatin1String("low-latency")) pick = p;
-            }
-            if (!pick.isEmpty())
-                b.applyCaptureAutoAdapt(pick.value("key").toString(), pick.value("colorSpace").toInt(), pick.value("contentRate").toInt());
+        // Format: 4K (shrunk to the eye size later, which is sharper than a smaller capture),
+        // else Veyra's low-latency plan, else whatever the card offers.
+        QVariantMap pick;
+        int rank = 0;
+        for (const auto& v : b.captureAutoAdapt(0).value("plans").toList()) {
+            const auto p = v.toMap();
+            if (!p.value("available").toBool()) continue;
+            const QString id = p.value("id").toString();
+            const int r = id == QLatin1String("supersample-4k") ? 3 : id == QLatin1String("low-latency") ? 2 : 1;
+            if (r > rank) { rank = r; pick = p; }
+        }
+        if (pick.isEmpty()) return;   // formats not read yet
+        if (!pick.value("selected").toBool()) {
+            b.applyCaptureAutoAdapt(pick.value("key").toString(), pick.value("colorSpace").toInt(), pick.value("contentRate").toInt());
             return;
         }
         b.startCaptureSession();
