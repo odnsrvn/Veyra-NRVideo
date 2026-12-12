@@ -200,7 +200,7 @@ bool StereoCapture::State::build(Gpu& g,const StereoSettings& cfg){
     };
     if(!pass(g.prep,"StereoPrep.dxil",1,3,8)||!pass(g.stats,"StereoStats.dxil",1,2,8)||
        !pass(g.depthPass,"StereoDepth.dxil",3,3,8)||!pass(g.upsample,"StereoUpsample.dxil",3,2,8)||
-       !pass(g.splat,"StereoSplat.dxil",2,2,24)||!pass(g.resolve,"StereoResolve.dxil",1,2,8)){
+       !pass(g.splat,"StereoSplat.dxil",1,2,24)||!pass(g.resolve,"StereoResolve.dxil",1,2,8)){
         fail(L"3D: shaders missing",std::format("stereo shaders failed to load from {}",narrow(runtime::shaderDirectory().wstring())));return false;
     }
     // GPU time of each frame's stereo work.
@@ -302,10 +302,9 @@ bool StereoCapture::State::process(Gpu& g,const Job& job,const StereoSettings& c
     pipeline::makeSrv(d,g.guide.Get(),DXGI_FORMAT_R8G8B8A8_UNORM,srv(g.upsample,5,2));
     pipeline::makeUav(d,g.depthFull.Get(),DXGI_FORMAT_R16_FLOAT,srv(g.upsample,5,3));
     pipeline::makeUav(d,g.zbuf.Get(),DXGI_FORMAT_R32_UINT,srv(g.upsample,5,4));
-    pipeline::makeSrv(d,g.depthFull.Get(),DXGI_FORMAT_R16_FLOAT,srv(g.splat,4,0));
-    pipeline::makeSrv(d,s.color.Get(),s.format,srv(g.splat,4,1));
-    pipeline::makeUav(d,g.zbuf.Get(),DXGI_FORMAT_R32_UINT,srv(g.splat,4,2));
-    bufferUav(d,g.state.Get(),64,srv(g.splat,4,3));
+    pipeline::makeSrv(d,g.depthFull.Get(),DXGI_FORMAT_R16_FLOAT,srv(g.splat,3,0));
+    pipeline::makeUav(d,g.zbuf.Get(),DXGI_FORMAT_R32_UINT,srv(g.splat,3,1));
+    bufferUav(d,g.state.Get(),64,srv(g.splat,3,2));
     pipeline::makeSrv(d,s.color.Get(),s.format,srv(g.resolve,3,0));
     pipeline::makeUav(d,g.zbuf.Get(),DXGI_FORMAT_R32_UINT,srv(g.resolve,3,1));
     pipeline::makeUav(d,g.sbs.Get(),DXGI_FORMAT_R8G8B8A8_UNORM,srv(g.resolve,3,2));
@@ -332,7 +331,7 @@ bool StereoCapture::State::process(Gpu& g,const Job& job,const StereoSettings& c
     // Both eyes: forward warp with a depth test, then colour and background gap fill.
     {float c[24]={f(g.eyeW),f(g.eyeH),f(s.hdrMode),f(uint32_t(cfg.swapEyes)),cfg.strength,cfg.convergence,.01f,f(std::min(cfg.flatCount,4u))};
      for(unsigned i=0;i<4;++i)for(unsigned k=0;k<4;++k)c[8+4*i+k]=cfg.flat[i][k];
-     g.splat.bind(L.Get(),c,table(g.splat,4,0),table(g.splat,4,2));L->Dispatch(groups(2*g.eyeW,16),groups(g.eyeH,8),1);}
+     g.splat.bind(L.Get(),c,table(g.splat,3,0),table(g.splat,3,1));L->Dispatch(groups(2*g.eyeW,16),groups(g.eyeH,8),1);}
     st.uavBarrier(L.Get(),g.zbuf.Get());
     st.transition(L.Get(),g.sbs.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     {const uint32_t radius=uint32_t(cfg.strength*float(g.eyeW))+2; // widest gap: the full disparity range
