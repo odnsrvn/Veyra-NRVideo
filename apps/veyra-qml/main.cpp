@@ -751,15 +751,13 @@ static void startVeyra3D(veyra::ui::QmlPlayerBridge& b, int flatFps = 0, QQuickW
                 if (why != last) veyra::log::info(tag, "DLSS 5 not available yet: " + (last = why).toStdString());
             }
         }
-        // DLSS 5's motion input (NVIDIA optical flow), grid 4. 4K30 (TV and Moonlight), the highest-quality modes:
-        // the Quality preset (12-15 ms at native 4K; holds 29-30 fps, accepted). Finer grids did not
-        // fit a 33 ms game frame (grid 2: 37 ms, 18 fps; grid 1: 76 ms, 11 fps). Elsewhere Balanced
-        // (6.6 ms), which leaves room for frame generation and the 3D stage.
-        const int flow = flatFps == 30 ? 2 : 1;   // engine::FlowQuality::Quality / Balanced
-        if (b.flowQuality() != flow || b.nvidiaFlowGrid() != 4) {
-            b.setFlowQuality(flow);
+        // DLSS 5's motion input (NVIDIA optical flow): Balanced, grid 4, in every mode. At native
+        // 4K (the 4K30 modes) Quality averaged 29.65 fps (30 only 67% of the time); Balanced holds
+        // 30 (6.6 ms). Finer grids did not fit a game frame (grid 2: 18 fps, grid 1: 11 fps).
+        if (b.flowQuality() != 1 || b.nvidiaFlowGrid() != 4) {
+            b.setFlowQuality(1);    // engine::FlowQuality::Balanced
             b.setNvidiaFlowGrid(4);
-            veyra::log::info(tag, std::format("optical flow quality {}, grid 4", flow));
+            veyra::log::info(tag, "optical flow Balanced, grid 4");
             return;
         }
         // DLSS frame generation: off in 3D (each 3D frame costs a depth pass), else N/30 x.

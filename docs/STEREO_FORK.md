@@ -68,10 +68,10 @@ rest of the GPU stays with DLSS 5 neural rendering (NR), which runs before it.
   restored on exit) and opens fullscreen there once the capture runs. Connect the TV to the
   XG Mobile's HDMI port (not USB-C, which the AMD iGPU drives at HDMI 2.0 without VRR), so the
   picture stays on the RTX 5090 with VRR.
-- At 30 (both `--veyra2d=30` and `--veyratv=30`, the highest-quality modes) DLSS 5's optical
-  flow runs at the Quality preset, grid 4: 12-15 ms at native 4K, 29-30 fps. Finer grids do
-  not fit a game frame (grid 2: 37 ms, 18 fps; grid 1: 76 ms, 11 fps). Every other mode uses
-  Balanced (6.6 ms). Native 4K DLSS 5 plus frame generation on the TV overran the frame
+- DLSS 5's optical flow runs at the Balanced preset, grid 4, in every mode (6.6 ms). In the
+  4K30 modes (DLSS 5 at native 4K) the Quality preset took 11-15 ms and averaged 29.65 fps in
+  10 minutes of play (30 fps only 67% of seconds); Balanced holds 30. Finer grids do not fit a
+  game frame (grid 2: 37 ms, 18 fps; grid 1: 76 ms, 11 fps). Native 4K DLSS 5 plus frame generation on the TV overran the frame
   (flow 13.7 + NR 19.7 ms) and frame generation stopped, so frame generation stays at 1440p.
 - Desktop shortcuts (folder "GTA VI"): GTA VI 3D (`--veyra3d`), GTA VI 4K30 (`--veyra2d=30`),
   GTA VI TV 4K30 (`--veyratv=30`).
@@ -124,7 +124,7 @@ flat = 0.01,0.76,0.17,0.22   ; up to four x,y,w,h regions kept flat (minimap etc
 | same, `--veyra2d=60/90/120` (DLSS 5 1440p, DLSS FG 2x/3x/4x) | 60/90/120 fps steady, GPU 17 ms, capture to Sunshine ~40/45/47 ms p95 |
 | same, `--veyratv=120` (laptop panel, no TV attached) | 120 fps displayed, present to scanout 5 ms |
 | same, LG TV 4K120 VRR on the 5090's HDMI, `--veyratv=90/120` (DLSS 5 1440p) | 90/120 fps, GPU 46/50 %, 93/101 W, capture to present 46/49 ms p95 |
-| same, `--veyratv=30` (DLSS 5 native 4K, Quality flow) | 29-30 fps, GPU 32.6 ms p95 (flow 13.3, DLSS 5 19.5) |
+| same, `--veyratv=30` (DLSS 5 native 4K, Quality flow; replaced by Balanced) | 29-30 fps, GPU 32.6 ms p95 (flow 13.3, DLSS 5 19.5) |
 | Vision Pro / Moonlight | not yet |
 
 ## Upstream files touched (keep this list complete)
