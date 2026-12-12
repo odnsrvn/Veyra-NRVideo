@@ -97,9 +97,9 @@ struct Gpu {
     ComPtr<ID3D12Fence> shared;
     std::array<ComPtr<ID3D12Resource>,kOut> out;
     std::array<HANDLE,kOut+1> handles{};
-    ComPtr<ID3D12Resource> tensorIn,tensorOut,state,luma,lumaPrev,depth,depthPrev,sbs;
+    ComPtr<ID3D12Resource> tensorIn,tensorOut,state,luma,lumaPrev,guide,depth,depthPrev,depthFull,zbuf,sbs;
     ComPtr<ID3D12QueryHeap> timer;ComPtr<ID3D12Resource> timerRead;double tickMs=0;
-    ComputePass prep,stats,depthPass,warp;
+    ComputePass prep,stats,depthPass,upsample,splat,resolve;
     pipeline::StateTracker states;
     ComPtr<IDMLDevice> dml;
     OrtSession* session=nullptr;OrtIoBinding* binding=nullptr;OrtRunOptions* run=nullptr;OrtMemoryInfo* mem=nullptr;
@@ -173,7 +173,7 @@ bool StereoCapture::State::build(Gpu& g,const StereoSettings& cfg){
     D3D12_RESOURCE_DESC td{};td.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;td.Width=2*g.eyeW;td.Height=g.eyeH;
     td.DepthOrArraySize=1;td.MipLevels=1;td.Format=DXGI_FORMAT_R8G8B8A8_UNORM;td.SampleDesc.Count=1;
     // Render-target only: D3D11 (Sunshine) will not open shared textures that are UAV-capable on
-    // some drivers (AMD), so the warp writes a private texture that is then copied in.
+    // some drivers (AMD), so the last pass writes a private texture that is then copied in.
     td.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     bool ok=SUCCEEDED(d->CreateFence(0,D3D12_FENCE_FLAG_SHARED,IID_PPV_ARGS(&g.shared)))&&
             SUCCEEDED(d->CreateSharedHandle(g.shared.Get(),nullptr,GENERIC_ALL,kFenceName,&g.handles[kOut]));
@@ -188,6 +188,9 @@ bool StereoCapture::State::build(Gpu& g,const StereoSettings& cfg){
     g.lumaPrev=pipeline::makeTexture(d,g.depthW,g.depthH,DXGI_FORMAT_R16_FLOAT,true);
     g.depth=pipeline::makeTexture(d,g.depthW,g.depthH,DXGI_FORMAT_R16_FLOAT,true);
     g.depthPrev=pipeline::makeTexture(d,g.depthW,g.depthH,DXGI_FORMAT_R16_FLOAT,true);
+    g.guide=pipeline::makeTexture(d,g.depthW,g.depthH,DXGI_FORMAT_R8G8B8A8_UNORM,true);
+    g.depthFull=pipeline::makeTexture(d,g.eyeW,g.eyeH,DXGI_FORMAT_R16_FLOAT,true);
+    g.zbuf=pipeline::makeTexture(d,2*g.eyeW,g.eyeH,DXGI_FORMAT_R32_UINT,true);
     g.sbs=pipeline::makeTexture(d,2*g.eyeW,g.eyeH,DXGI_FORMAT_R8G8B8A8_UNORM,true);
     for(auto* r:{g.tensorIn.Get(),g.tensorOut.Get(),g.state.Get()})g.states.set(r,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     // Shaders: per slot one block of descriptors (SRVs then UAVs).
@@ -195,8 +198,9 @@ bool StereoCapture::State::build(Gpu& g,const StereoSettings& cfg){
     auto pass=[&](ComputePass& p,const char* file,UINT srv,UINT uav,UINT constants){
         return p.loadShader(file,cs)&&p.create(d,cs,kSlots*(srv+uav),srv,uav,constants,0,true);
     };
-    if(!pass(g.prep,"StereoPrep.dxil",1,2,8)||!pass(g.stats,"StereoStats.dxil",1,2,8)||
-       !pass(g.depthPass,"StereoDepth.dxil",3,3,8)||!pass(g.warp,"StereoWarp.dxil",2,2,24)){
+    if(!pass(g.prep,"StereoPrep.dxil",1,3,8)||!pass(g.stats,"StereoStats.dxil",1,2,8)||
+       !pass(g.depthPass,"StereoDepth.dxil",3,3,8)||!pass(g.upsample,"StereoUpsample.dxil",3,2,8)||
+       !pass(g.splat,"StereoSplat.dxil",1,2,24)||!pass(g.resolve,"StereoResolve.dxil",1,2,8)){
         fail(L"3D: shaders missing",std::format("stereo shaders failed to load from {}",narrow(runtime::shaderDirectory().wstring())));return false;
     }
     // GPU time of each frame's stereo work.
@@ -263,13 +267,15 @@ bool StereoCapture::State::process(Gpu& g,const Job& job,const StereoSettings& c
     // List 1: the frame -> model input and luma.
     L->Reset(s.alloc.Get(),nullptr);
     if(g.timer)L->EndQuery(g.timer.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2*job.slot);
-    pipeline::makeSrv(d,s.color.Get(),s.format,srv(g.prep,3,0));
-    bufferUav(d,g.tensorIn.Get(),3*plane,srv(g.prep,3,1));
-    pipeline::makeUav(d,g.luma.Get(),DXGI_FORMAT_R16_FLOAT,srv(g.prep,3,2));
+    pipeline::makeSrv(d,s.color.Get(),s.format,srv(g.prep,4,0));
+    bufferUav(d,g.tensorIn.Get(),3*plane,srv(g.prep,4,1));
+    pipeline::makeUav(d,g.luma.Get(),DXGI_FORMAT_R16_FLOAT,srv(g.prep,4,2));
+    pipeline::makeUav(d,g.guide.Get(),DXGI_FORMAT_R8G8B8A8_UNORM,srv(g.prep,4,3));
     st.transition(L.Get(),s.color.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     st.transition(L.Get(),g.luma.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    st.transition(L.Get(),g.guide.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     {const float c[8]={f(g.depthW),f(g.depthH),f(s.hdrMode),0,0,0,0,0};
-     g.prep.bind(L.Get(),c,table(g.prep,3,0),table(g.prep,3,1));L->Dispatch(groups(g.depthW,8),groups(g.depthH,8),1);}
+     g.prep.bind(L.Get(),c,table(g.prep,4,0),table(g.prep,4,1));L->Dispatch(groups(g.depthW,8),groups(g.depthH,8),1);}
     st.transition(L.Get(),s.color.Get(),D3D12_RESOURCE_STATE_COMMON);
     L->Close();
     g.queue->Wait(job.fence.Get(),job.value); // the presenter's copy into this slot
@@ -291,10 +297,17 @@ bool StereoCapture::State::process(Gpu& g,const Job& job,const StereoSettings& c
     bufferUav(d,g.tensorOut.Get(),plane,srv(g.depthPass,6,3));
     bufferUav(d,g.state.Get(),64,srv(g.depthPass,6,4));
     pipeline::makeUav(d,g.depth.Get(),DXGI_FORMAT_R16_FLOAT,srv(g.depthPass,6,5));
-    pipeline::makeSrv(d,s.color.Get(),s.format,srv(g.warp,4,0));
-    pipeline::makeSrv(d,g.depth.Get(),DXGI_FORMAT_R16_FLOAT,srv(g.warp,4,1));
-    pipeline::makeUav(d,g.sbs.Get(),DXGI_FORMAT_R8G8B8A8_UNORM,srv(g.warp,4,2));
-    bufferUav(d,g.state.Get(),64,srv(g.warp,4,3));
+    pipeline::makeSrv(d,s.color.Get(),s.format,srv(g.upsample,5,0));
+    pipeline::makeSrv(d,g.depth.Get(),DXGI_FORMAT_R16_FLOAT,srv(g.upsample,5,1));
+    pipeline::makeSrv(d,g.guide.Get(),DXGI_FORMAT_R8G8B8A8_UNORM,srv(g.upsample,5,2));
+    pipeline::makeUav(d,g.depthFull.Get(),DXGI_FORMAT_R16_FLOAT,srv(g.upsample,5,3));
+    pipeline::makeUav(d,g.zbuf.Get(),DXGI_FORMAT_R32_UINT,srv(g.upsample,5,4));
+    pipeline::makeSrv(d,g.depthFull.Get(),DXGI_FORMAT_R16_FLOAT,srv(g.splat,3,0));
+    pipeline::makeUav(d,g.zbuf.Get(),DXGI_FORMAT_R32_UINT,srv(g.splat,3,1));
+    bufferUav(d,g.state.Get(),64,srv(g.splat,3,2));
+    pipeline::makeSrv(d,s.color.Get(),s.format,srv(g.resolve,3,0));
+    pipeline::makeUav(d,g.zbuf.Get(),DXGI_FORMAT_R32_UINT,srv(g.resolve,3,1));
+    pipeline::makeUav(d,g.sbs.Get(),DXGI_FORMAT_R8G8B8A8_UNORM,srv(g.resolve,3,2));
 
     st.transition(L.Get(),g.luma.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     {const float c[8]={f(g.depthW),f(g.depthH),.12f,.05f,.12f,0,0,0}; // range ease, median ease, cut luma step
@@ -305,12 +318,25 @@ bool StereoCapture::State::process(Gpu& g,const Job& job,const StereoSettings& c
     st.transition(L.Get(),g.depth.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     {const float c[8]={f(g.depthW),f(g.depthH),.85f,.2f,.01f,.06f,0,0}; // still keep, moving keep, motion range
      g.depthPass.bind(L.Get(),c,table(g.depthPass,6,0),table(g.depthPass,6,3));L->Dispatch(groups(g.depthW,8),groups(g.depthH,8),1);}
+    // Depth at eye resolution, snapped to the picture's edges; clears the z-buffer.
     st.transition(L.Get(),g.depth.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    st.transition(L.Get(),g.guide.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     st.transition(L.Get(),s.color.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    st.transition(L.Get(),g.sbs.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    st.transition(L.Get(),g.depthFull.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    st.transition(L.Get(),g.zbuf.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    {const float c[8]={f(g.eyeW),f(g.eyeH),f(g.depthW),f(g.depthH),f(s.hdrMode),0,0,0};
+     g.upsample.bind(L.Get(),c,table(g.upsample,5,0),table(g.upsample,5,3));L->Dispatch(groups(g.eyeW,16),groups(g.eyeH,8),1);}
+    st.transition(L.Get(),g.depthFull.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    st.uavBarrier(L.Get(),g.zbuf.Get());
+    // Both eyes: forward warp with a depth test, then colour and background gap fill.
     {float c[24]={f(g.eyeW),f(g.eyeH),f(s.hdrMode),f(uint32_t(cfg.swapEyes)),cfg.strength,cfg.convergence,.01f,f(std::min(cfg.flatCount,4u))};
      for(unsigned i=0;i<4;++i)for(unsigned k=0;k<4;++k)c[8+4*i+k]=cfg.flat[i][k];
-     g.warp.bind(L.Get(),c,table(g.warp,4,0),table(g.warp,4,2));L->Dispatch(groups(2*g.eyeW,16),groups(g.eyeH,8),1);}
+     g.splat.bind(L.Get(),c,table(g.splat,3,0),table(g.splat,3,1));L->Dispatch(groups(2*g.eyeW,16),groups(g.eyeH,8),1);}
+    st.uavBarrier(L.Get(),g.zbuf.Get());
+    st.transition(L.Get(),g.sbs.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    {const uint32_t radius=uint32_t(cfg.strength*float(g.eyeW))+2; // widest gap: the full disparity range
+     const float c[8]={f(g.eyeW),f(g.eyeH),f(s.hdrMode),f(radius),0,0,0,0};
+     g.resolve.bind(L.Get(),c,table(g.resolve,3,0),table(g.resolve,3,1));L->Dispatch(groups(2*g.eyeW,16),groups(g.eyeH,8),1);}
     st.transition(L.Get(),g.sbs.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE);
     st.transition(L.Get(),target,D3D12_RESOURCE_STATE_COPY_DEST);
     L->CopyResource(target,g.sbs.Get());

@@ -13,15 +13,22 @@ frame generation) without changing any upstream pass. The presenter's command li
 the frame into one of three slots. Everything else runs on the stereo stage's own queue and
 worker thread:
 
-1. `StereoPrep`: frame to depth-model input (NCHW, normalised) plus a small luma image.
+1. `StereoPrep`: frame to depth-model input (NCHW, normalised) plus small luma and colour images.
 2. Depth Anything 3 Mono Large (Apache-2.0), fp16 at its native 504x280, on ONNX Runtime + DirectML,
    bound to the same queue. `tools/stereo/export_da3mono.py` builds it from the official weights
    (fixed input size; inverse depth out, the same interface Depth Anything V2 had).
 3. `StereoStats`: 2nd/50th/98th percentiles of the model's inverse depth, eased over time, reset at scene cuts.
-4. `StereoDepth`: normalise, dilate near values by one texel (no halos), blend with the previous
-   map where the picture is still (no shimmer), follow it where it moves (no ghosting).
-5. `StereoWarp`: both eyes by fixed-point backward warp, full side-by-side, flat regions (HUD) on
-   the screen plane, written straight into the shared output.
+4. `StereoDepth`: normalise, blend with the previous map where the picture is still (no shimmer),
+   follow it where it moves, and never at depth edges (no outline trailing a moving character).
+5. `StereoUpsample`: depth to eye resolution by joint bilateral upsampling guided by the picture,
+   so depth edges follow the real outlines (hair, faces) instead of the model's coarse grid.
+6. `StereoSplat`: forward warp with a depth test (DIBR): every pixel goes to where it lands in each
+   eye and the nearest wins (`InterlockedMax` into a z-buffer), so characters cover the background
+   cleanly. On steep depth edges pixels snap to the near or far side (no flying pixels), and the
+   background's first pixels beside the edge, which carry the character's soft edge colour, are
+   left out (no faint outline). Flat regions (HUD) stay on the screen plane and on top.
+7. `StereoResolve`: colour for each eye pixel; uncovered gaps (background the character hid) are
+   filled by mirroring the background beside them, never the character. Full side-by-side output.
 
 Output: `VeyraStereoFrame0..2` (R8G8B8A8, 2 x eye width by eye height) and `VeyraStereoFence`,
 whose value n is the last finished frame, stored in texture `n % 3`. Sunshine's `veyra` backend
@@ -60,7 +67,7 @@ flat = 0.01,0.76,0.17,0.22   ; up to four x,y,w,h regions kept flat (minimap etc
 ## Notes
 
 - The shared textures are render-target only, not UAV: D3D11 cannot open UAV-capable shared
-  textures on AMD (E_INVALIDARG). The warp writes a private texture that is copied in (~0.1 ms).
+  textures on AMD (E_INVALIDARG). The last pass writes a private texture that is copied in (~0.1 ms).
 - Windows may put a new monitor in Duplicate mode (or leave it off) if that is what it remembers
   for that set of displays. Sunshine then switches Windows to Extend once (`SDC_TOPOLOGY_EXTEND`), which Windows remembers.
 - A 30 fps game captured at 60 fps: Veyra's automatic duplicate removal (on by default) passes
@@ -94,7 +101,7 @@ Upstream files changed only to register it:
 
 | File | Change |
 | --- | --- |
-| `CMakeLists.txt` | stereo sources, ORT/DirectML include dirs, four `veyra_shader_stereo_*` targets (after `veyra_shader_virtual_camera_nv12`) |
+| `CMakeLists.txt` | stereo sources, ORT/DirectML include dirs, six `veyra_shader_stereo_*` targets (after `veyra_shader_virtual_camera_nv12`) |
 | `include/veyra/engine/EngineController.h` | include `StereoCapture.h`; `stereo_` member; `outputCaptures_` now fans out to `cameraAndText_` and `stereo_` |
 | `src/engine/EngineController.cpp` | constructor: start `stereo_` when `VEYRA_STEREO` is set |
 | `apps/veyra-qml/main.cpp` | `--veyra3d` switch and `startVeyra3D()` (sets `VEYRA_STEREO`, NR layer, capture card) |

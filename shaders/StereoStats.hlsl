@@ -1,4 +1,4 @@
-// Stereo 2/4: robust range of the model's relative inverse depth, steadied over time.
+// Stereo 2/6: robust range of the model's relative inverse depth, steadied over time.
 // One group. Percentiles (2nd, 50th, 98th) instead of min/max so a few outliers cannot
 // flatten the scene; the range eases between frames (no "breathing"), except at scene cuts.
 // state: [0] near-range low  [1] high  [2] median (0..1)  [3] mean luma  [4] cut  [5] valid

@@ -1,10 +1,12 @@
-// Stereo 1/4: the finished frame -> Depth Anything V2 input (NCHW, ImageNet-normalised RGB)
-// and a small luma image for motion and scene-cut detection. One thread per depth pixel;
+// Stereo 1/6: the finished frame -> depth model input (NCHW, ImageNet-normalised RGB),
+// a small luma image for motion and scene-cut detection, and the same small picture in colour
+// (the guide StereoUpsample snaps depth edges to). One thread per depth pixel;
 // each averages a 4x4 grid over its footprint so the downscale does not alias.
 #include "HdrColor.hlsli"
 Texture2D<float4> frame : register(t0);
 RWStructuredBuffer<float> tensor : register(u0); // 3 planes of depthW*depthH
 RWTexture2D<float> luma : register(u1);
+RWTexture2D<unorm float4> guide : register(u2);
 SamplerState linearClamp : register(s1);
 cbuffer Constants : register(b0) {
     uint depthW; uint depthH; uint hdrMode; uint pad0;
@@ -29,4 +31,5 @@ void main(uint3 id : SV_DispatchThreadID){
     tensor[plane+i]=(c.g-.456)/.224;
     tensor[2*plane+i]=(c.b-.406)/.225;
     luma[id.xy]=dot(c,float3(.2126,.7152,.0722));
+    guide[id.xy]=float4(c,1);
 }
