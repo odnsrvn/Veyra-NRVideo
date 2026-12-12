@@ -21,6 +21,8 @@
 #include <QQmlContext>
 #include <QQuickItem>
 #include <QQuickWindow>
+#include <QScreen>
+#include <QGuiApplication>
 #include <QSGRendererInterface>
 #include <QKeyEvent>
 #include <QTimer>
@@ -669,20 +671,53 @@ void __cdecl fatalInvalidParameterHandler(const wchar_t*, const wchar_t*, const 
 // runtime, and connects the capture card in 4K (Veyra's supersample plan, else its low-latency plan). A 2 s
 // tick retries each step until it holds, so the card can be plugged in at any time
 // and a dropped capture reconnects by itself.
-static void startVeyra3D(veyra::ui::QmlPlayerBridge& b) {
+// flatFps 0: 3D (DLSS 5 at 1440p, no frame generation). 30/60/120 (--veyra2d=N): flat 4K,
+// DLSS 5 at native 4K and DLSS frame generation N/30 x on the game's 30 frames.
+// Settings persist between launches, so every mode sets all of them.
+// tv (--veyratv=N): the same picture on a TV instead of Sunshine: fullscreen on the physically
+// largest screen once the capture runs.
+static void startVeyra3D(veyra::ui::QmlPlayerBridge& b, int flatFps = 0, QQuickWindow* window = nullptr, bool tv = false) {
     auto* tick = new QTimer(&b);
-    QObject::connect(tick, &QTimer::timeout, &b, [&b] {
+    QObject::connect(tick, &QTimer::timeout, &b, [&b, flatFps, window, tv] {
+        const char* tag = tv ? "veyratv" : flatFps ? "veyra2d" : "veyra3d";
+        // TV: once, fullscreen on the biggest screen (the TV beside a 13" laptop panel).
+        static bool placed = false;
+        if (tv && window && b.running() && !placed) {
+            placed = true;
+            QScreen* best = nullptr;
+            double area = 0;
+            for (auto* screen : QGuiApplication::screens()) {
+                const auto mm = screen->physicalSize();
+                if (mm.width() * mm.height() > area) { area = mm.width() * mm.height(); best = screen; }
+            }
+            QString id;
+            if (best) {
+                const auto at = QStringLiteral("(%1, %2)").arg(best->geometry().x()).arg(best->geometry().y());
+                for (const auto& v : b.fullscreenDisplays()) {
+                    const auto d = v.toMap();
+                    if (d.value("label").toString().endsWith(at)) id = d.value("id").toString();
+                }
+            }
+            if (!id.isEmpty()) b.setPreference(QStringLiteral("fullscreenDisplay"), id);
+            if (window->visibility() != QWindow::FullScreen) QMetaObject::invokeMethod(window, "toggleFullscreen");
+            veyra::log::info(tag, std::format("fullscreen on {} ({:.0f} Hz, {}x{} mm) display={}",
+                best ? best->name().toStdString() : std::string("?"), best ? best->refreshRate() : 0.0,
+                best ? best->physicalSize().width() : 0, best ? best->physicalSize().height() : 0, !id.isEmpty()));
+        }
         // DLSS 5: runtime 3 is "RTX 50 · NVIDIA original" (nvngx_dlssnr.dll).
         bool nr = false;
         for (const auto& v : b.nrLayers()) {
             const auto l = v.toMap();
             const bool dlss5 = l.value("enabled").toBool() && l.value("runtime").toInt() == 3;
-            // NR at 1440p, the eye size: anything finer is shrunk away by the 3D stage, and
-            // native 4K (3840x2160) left 21 fps with the 3D stage.
-            constexpr int kP1440 = 5;   // pipeline::NrSizePolicy::P1440
-            if (dlss5 && l.value("sizePolicy").toInt() != kP1440) {
-                const bool set = b.setNrLayerParameter(l.value("index").toInt(), QStringLiteral("sizePolicy"), kP1440);
-                veyra::log::info("veyra3d", std::format("DLSS 5 at 1440p set={}", set));
+            // 3D: NR at 1440p, the eye size: anything finer is shrunk away by the 3D stage, and
+            // native 4K (3840x2160) left 21 fps with the 3D stage. 2D at 30: native 4K. 2D with
+            // frame generation: 1440p, upscaled to the 4K output (native 4K NR plus DLSS frame
+            // generation held only 26-27 real frames a second).
+            constexpr int kNative = 1, kP1440 = 5;   // pipeline::NrSizePolicy::Native, P1440
+            const int size = flatFps == 30 ? kNative : kP1440;
+            if (dlss5 && l.value("sizePolicy").toInt() != size) {
+                const bool set = b.setNrLayerParameter(l.value("index").toInt(), QStringLiteral("sizePolicy"), size);
+                veyra::log::info(tag, std::format("DLSS 5 size policy {} set={}", size, set));
             }
             nr = nr || dlss5;
         }
@@ -694,11 +729,27 @@ static void startVeyra3D(veyra::ui::QmlPlayerBridge& b) {
                 const int layer = b.nrLayers().isEmpty() ? -1 : b.nrLayers().front().toMap().value("index").toInt();
                 const bool set = layer >= 0 && b.setNrLayerParameter(layer, QStringLiteral("runtime"), 3)
                                  && b.setAllNrEnabled(true);
-                veyra::log::info("veyra3d", std::format("DLSS 5 layer on={}", set));
+                veyra::log::info(tag, std::format("DLSS 5 layer on={}", set));
             } else {
                 static QString last;
                 const QString why = cap.value("reason").toString();
-                if (why != last) veyra::log::info("veyra3d", "DLSS 5 not available yet: " + (last = why).toStdString());
+                if (why != last) veyra::log::info(tag, "DLSS 5 not available yet: " + (last = why).toStdString());
+            }
+        }
+        // DLSS frame generation: off in 3D (each 3D frame costs a depth pass), else N/30 x.
+        {
+            const int want = flatFps ? std::max(1, flatFps / 30) : 1;
+            static int added = 0;
+            if (nr && b.fgMultiplier() != want) {
+                if (want > 1) {
+                    if (b.fgBackendName() != QLatin1String("dlss")) b.setFgBackendName(QStringLiteral("dlss"));
+                    b.setFgMultiplier(want);
+                    if (b.fgMultiplier() != want && added++ < 3) { b.addEffect(QStringLiteral("dlss-fg")); b.setFgMultiplier(want); }
+                } else {
+                    b.setFgMultiplier(1);
+                }
+                veyra::log::info(tag, std::format("DLSS frame generation {}x set={}", want, b.fgMultiplier() == want));
+                if (added <= 3) return;   // give up after a few tries rather than never capturing
             }
         }
         // Capture card: the Elgato only. Never fall back to another device (a laptop webcam
@@ -712,12 +763,12 @@ static void startVeyra3D(veyra::ui::QmlPlayerBridge& b) {
         }
         static bool waiting = false;
         if (card.isEmpty()) {
-            if (!waiting) veyra::log::info("veyra3d", "waiting for the Elgato capture card (not connected)");
+            if (!waiting) veyra::log::info(tag, "waiting for the Elgato capture card (not connected)");
             waiting = true;
             b.refreshCaptureDevices();
             return;
         }
-        if (waiting) veyra::log::info("veyra3d", "Elgato capture card connected");
+        if (waiting) veyra::log::info(tag, "Elgato capture card connected");
         waiting = false;
         if (b.captureDeviceId() != card) { b.setCaptureDeviceId(card); return; }
         // Format: 4K (shrunk to the eye size later, which is sharper than a smaller capture),
@@ -740,7 +791,7 @@ static void startVeyra3D(veyra::ui::QmlPlayerBridge& b) {
         // (60->30, repeats skipped), which halves DLSS 5's work and pays for native 4K.
         if (b.contentRate() != int(veyra::engine::ContentRate::Capture60To30)) {
             b.setContentRate(int(veyra::engine::ContentRate::Capture60To30));
-            veyra::log::info("veyra3d", "content rate 60->30 (repeats skipped)");
+            veyra::log::info(tag, "content rate 60->30 (repeats skipped)");
             return;
         }
         b.startCaptureSession();
@@ -1266,6 +1317,8 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
     int exitAfterMs = updateProbe ? 350 : 0;
     QString diagnosticRoot;
     bool veyra3d = false;
+    int veyra2dFps = 0;   // --veyra2d=30|60|90|120: flat 4K for Sunshine instead of 3D
+    bool veyraTv = false; // --veyratv=N: the same, fullscreen on a TV, no Sunshine
     int diagnosticSeconds = 180;
     for (int i = 1; i < args.size(); ++i) {
         const QString& a = args.at(i);
@@ -1361,6 +1414,13 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
             });
         } else if (a == QLatin1String("--veyra3d")) {
             veyra3d = true;
+        } else if (a.startsWith(QLatin1String("--veyra2d="))) {
+            veyra3d = true;
+            veyra2dFps = a.mid(10).toInt();
+        } else if (a.startsWith(QLatin1String("--veyratv="))) {
+            veyra3d = true;
+            veyraTv = true;
+            veyra2dFps = a.mid(10).toInt();
         } else if (!a.startsWith(QLatin1Char('-'))) {
             openPath = a;
         }
@@ -1393,7 +1453,7 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
         return 1;
     }
     logStartupStage(startupOrigin, "qml-window-ready");
-    if (veyra3d) startVeyra3D(bridge);
+    if (veyra3d) startVeyra3D(bridge, veyra2dFps, window, veyraTv);
     if (testSize.isValid()) window->resize(testSize);
 
     // Fullscreen must own the whole monitor. Without telling the shell, the taskbar
@@ -1869,8 +1929,13 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
 }
 
 int main(int argc, char** argv) {
-    for (int i = 1; i < argc; ++i)   // --veyra3d: the engine reads VEYRA_STEREO when it starts
+    for (int i = 1; i < argc; ++i) {  // --veyra3d / --veyra2d=N: the engine reads these when it starts
         if (std::strcmp(argv[i], "--veyra3d") == 0) SetEnvironmentVariableW(L"VEYRA_STEREO", L"1");
+        if (std::strncmp(argv[i], "--veyra2d=", 10) == 0) {
+            SetEnvironmentVariableW(L"VEYRA_STEREO", L"1");
+            SetEnvironmentVariableW(L"VEYRA_STEREO_2D", std::to_wstring(std::max(1, std::atoi(argv[i] + 10))).c_str());
+        }
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--gamesub-self-test") == 0)
         return veyra::ui::runGameSubSelfTest(argc, argv);
     if (argc == 2 && std::strcmp(argv[1], "--read-live-captions") == 0)

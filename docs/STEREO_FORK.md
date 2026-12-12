@@ -58,7 +58,17 @@ rest of the GPU stays with DLSS 5 neural rendering (NR), which runs before it.
   Elgato capture card only (never a webcam; it waits until the card is connected) in native 4K60 (Veyra's "4K supersample" plan, else its
   low-latency plan); the 3D stage shrinks it to the eye size. Set the PS5 to output 2160p. A 2 s tick retries each
   step, so the card can be plugged in later and a dropped capture reconnects.
-- Without the switch, `VEYRA_STEREO=1` turns on only the 3D output.
+- Flat 4K instead of 3D, `--veyra2d=N` (N = 30, 60, 90 or 120): the 3D stage passes the finished
+  picture straight through at 3840x2160 (`StereoFlat`, 0.15 ms), so Sunshine streams flat 4K.
+  N = 30 runs DLSS 5 at native 4K; above 30, DLSS frame generation makes N/30 x frames from the
+  game's 30 (2x, 3x, 4x) and DLSS 5 runs at 1440p upscaled to 4K (native 4K plus frame generation
+  held only 26-27 real frames a second). Set Moonlight to 3840x2160 at N.
+- On a TV instead, `--veyratv=N`: the same picture settings, no Sunshine, and Veyra opens
+  fullscreen on the physically largest screen once the capture runs. Connect the TV to the
+  XG Mobile's HDMI port, so the picture stays on the RTX 5090.
+- Every mode sets DLSS 5 size, frame generation and 60->30 itself, since Veyra keeps settings
+  between launches (3D turns frame generation off).
+- Without the switch, `VEYRA_STEREO=1` turns on only the 3D output (`VEYRA_STEREO_2D=N` for flat).
 - Settings: `stereo.ini` beside the executable or in `%LOCALAPPDATA%\Veyra`:
 
 ```ini
@@ -101,6 +111,9 @@ flat = 0.01,0.76,0.17,0.22   ; up to four x,y,w,h regions kept flat (minimap etc
 | Depth Anything 3 Mono Large 504x280 on DirectML, model alone | 20 ms (TensorRT: 17.5 ms, not worth ~1.5 GB of runtime) |
 | Elgato 4K X (2560x1440@60 capture) + DLSS 5 NR + 3D, `--veyra3d` | capture 60 fps, NR 10 ms p95, 3D 28-30 fps into Sunshine |
 | Elgato 4K X at native 3840x2160@60 NV12, GTA VI (30 fps), NR + 3D | 30 fps end to end, 3D 19 ms, capture to present 6 ms p95 |
+| RTX 5090 Laptop (XG Mobile), GTA VI, `--veyra2d=30` (DLSS 5 native 4K) | 30 fps, GPU 25.9 ms, capture to Sunshine ~30 ms p95 |
+| same, `--veyra2d=60/90/120` (DLSS 5 1440p, DLSS FG 2x/3x/4x) | 60/90/120 fps steady, GPU 17 ms, capture to Sunshine ~40/45/47 ms p95 |
+| same, `--veyratv=120` (laptop panel, no TV attached) | 120 fps displayed, present to scanout 5 ms |
 | Vision Pro / Moonlight | not yet |
 
 ## Upstream files touched (keep this list complete)
@@ -110,10 +123,10 @@ Upstream files changed only to register it:
 
 | File | Change |
 | --- | --- |
-| `CMakeLists.txt` | stereo sources, ORT/DirectML include dirs, nine `veyra_shader_stereo_*` targets (after `veyra_shader_virtual_camera_nv12`) |
+| `CMakeLists.txt` | stereo sources, ORT/DirectML include dirs, ten `veyra_shader_stereo_*` targets (after `veyra_shader_virtual_camera_nv12`) |
 | `include/veyra/engine/EngineController.h` | include `StereoCapture.h`; `stereo_` member; `outputCaptures_` now fans out to `cameraAndText_` and `stereo_` |
 | `src/engine/EngineController.cpp` | constructor: start `stereo_` when `VEYRA_STEREO` is set |
-| `apps/veyra-qml/main.cpp` | `--veyra3d` switch and `startVeyra3D()` (sets `VEYRA_STEREO`, NR layer, capture card) |
+| `apps/veyra-qml/main.cpp` | `--veyra3d`, `--veyra2d=N`, `--veyratv=N` switches and `startVeyra3D()` (sets `VEYRA_STEREO`(`_2D`), NR layer and size, frame generation, 60->30, capture card, TV fullscreen) |
 
 Sunshine fork (`veyra-capture` branch): new `src/platform/windows/display_veyra.cpp`,
 `virtual_display.{h,cpp}`, `third-party/sudovda/*`; one-line edits in `display_base.cpp`

@@ -1,7 +1,8 @@
 #pragma once
 // Veyra 3D fork (docs/STEREO_FORK.md). Converts every finished frame to stereo 3D and
 // publishes it as full side-by-side for Sunshine's "veyra" capture backend:
-//   shared textures VeyraStereoFrame0..2 (R8G8B8A8, 2*eyeWidth x eyeHeight) and a shared
+//   shared textures VeyraStereoFrame0..2 (R8G8B8A8, 2*eyeWidth x eyeHeight; in 2D mode
+//   eyeWidth x eyeHeight) and a shared
 //   fence VeyraStereoFence whose value n is the last finished frame, in texture n % 3.
 // The presenter's list only copies the frame (cheap); depth (Depth Anything V2 Small on
 // ONNX Runtime + DirectML), stabilisation and the eye warp run on this class's own queue
@@ -22,6 +23,9 @@ struct StereoSettings {
     bool swapEyes=false;
     uint32_t flatCount=0;     // regions kept on the screen plane (HUD, minimap)
     float flat[4][4]{};       // normalised x, y, w, h
+    // 2D: no depth or eye warp; the finished picture passes straight through at eye size
+    // (VEYRA_STEREO_2D=<fps> from --veyra2d: 3840x2160 at that rate, for flat 4K streaming).
+    bool mode2d=false;
     // Reads stereo.ini beside the executable or in %LOCALAPPDATA%\Veyra; defaults otherwise.
     static StereoSettings load();
 };

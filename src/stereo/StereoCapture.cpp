@@ -102,7 +102,8 @@ struct Gpu {
     std::array<HANDLE,kOut+1> handles{};
     ComPtr<ID3D12Resource> tensorIn,tensorOut,state,luma,lumaPrev,guide,depth,depthPrev,depthFull,zbuf,sbs;
     ComPtr<ID3D12QueryHeap> timer;ComPtr<ID3D12Resource> timerRead;double tickMs=0;
-    ComputePass prep,stats,depthPass,upsample,splat,resolve,flowInput,motion,memory;
+    ComputePass prep,stats,depthPass,upsample,splat,resolve,flowInput,motion,memory,flat;
+    bool mode2d=false;   // the picture passes straight through (no depth model, flow or warp)
     // Background memory (fills uncovered gaps with background seen earlier): our own NVIDIA
     // optical flow between the frames this stage processes, at half eye resolution.
     ComPtr<ID3D12Resource> flowA,flowB,flowRaw,flowCost,bgFlow;
@@ -181,7 +182,7 @@ bool StereoCapture::State::build(Gpu& g,const StereoSettings& cfg){
     // Outputs Sunshine opens by name. Sunshine is stopped first: it holds the old names open.
     sunshine.stop();
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
-    D3D12_RESOURCE_DESC td{};td.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;td.Width=2*g.eyeW;td.Height=g.eyeH;
+    D3D12_RESOURCE_DESC td{};td.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;td.Width=(cfg.mode2d?1:2)*g.eyeW;td.Height=g.eyeH;
     td.DepthOrArraySize=1;td.MipLevels=1;td.Format=DXGI_FORMAT_R8G8B8A8_UNORM;td.SampleDesc.Count=1;
     // Render-target only: D3D11 (Sunshine) will not open shared textures that are UAV-capable on
     // some drivers (AMD), so the last pass writes a private texture that is then copied in.
@@ -192,6 +193,32 @@ bool StereoCapture::State::build(Gpu& g,const StereoSettings& cfg){
         ok=SUCCEEDED(d->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_SHARED,&td,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&g.out[i])))&&
            SUCCEEDED(d->CreateSharedHandle(g.out[i].Get(),nullptr,GENERIC_ALL,kOutNames[i],&g.handles[i]));
     if(!ok){fail(L"3D: shared output could not be created (another Veyra running?)","shared textures/fence failed");return false;}
+    // GPU time of each frame's work.
+    auto makeTimer=[&]{
+        D3D12_QUERY_HEAP_DESC qh{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,2*kSlots};
+        uint64_t freq=0;
+        if(SUCCEEDED(d->CreateQueryHeap(&qh,IID_PPV_ARGS(&g.timer)))&&SUCCEEDED(g.queue->GetTimestampFrequency(&freq))&&freq){
+            D3D12_HEAP_PROPERTIES rb{D3D12_HEAP_TYPE_READBACK};
+            D3D12_RESOURCE_DESC bd{};bd.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;bd.Width=16*kSlots;bd.Height=1;
+            bd.DepthOrArraySize=1;bd.MipLevels=1;bd.SampleDesc.Count=1;bd.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            d->CreateCommittedResource(&rb,D3D12_HEAP_FLAG_NONE,&bd,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&g.timerRead));
+            g.tickMs=1000.0/double(freq);
+        }
+    };
+    // 2D: one pass from the picture into the output's format; nothing else is needed.
+    if(cfg.mode2d){
+        g.mode2d=true;
+        g.sbs=pipeline::makeTexture(d,g.eyeW,g.eyeH,DXGI_FORMAT_R8G8B8A8_UNORM,true);
+        std::vector<uint8_t> cs;
+        if(!g.sbs||!g.flat.loadShader("StereoFlat.dxil",cs)||!g.flat.create(d,cs,kSlots*2,1,1,8,0,true)){
+            fail(L"2D: shader or texture missing","StereoFlat.dxil or output texture failed");return false;
+        }
+        makeTimer();
+        std::wstring why;
+        if(!sunshine.start(why))log::warn("stereo",narrow(why));
+        log::info("stereo",std::format("ready (2D): out {}x{} on own queue; shared {}",g.eyeW,g.eyeH,narrow(kFenceName)));
+        return true;
+    }
     // Working textures and buffers.
     const uint32_t plane=g.depthW*g.depthH;
     g.tensorIn=makeBuffer(d,uint64_t(plane)*12);g.tensorOut=makeBuffer(d,uint64_t(plane)*4);g.state=makeBuffer(d,256);
@@ -238,16 +265,7 @@ bool StereoCapture::State::build(Gpu& g,const StereoSettings& cfg){
         }
         if(!g.flowOn)log::warn("stereo","NVIDIA optical flow unavailable: gaps use the mirrored fill only");
     }
-    // GPU time of each frame's stereo work.
-    D3D12_QUERY_HEAP_DESC qh{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,2*kSlots};
-    uint64_t freq=0;
-    if(SUCCEEDED(d->CreateQueryHeap(&qh,IID_PPV_ARGS(&g.timer)))&&SUCCEEDED(g.queue->GetTimestampFrequency(&freq))&&freq){
-        D3D12_HEAP_PROPERTIES rb{D3D12_HEAP_TYPE_READBACK};
-        D3D12_RESOURCE_DESC bd{};bd.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;bd.Width=16*kSlots;bd.Height=1;
-        bd.DepthOrArraySize=1;bd.MipLevels=1;bd.SampleDesc.Count=1;bd.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        d->CreateCommittedResource(&rb,D3D12_HEAP_FLAG_NONE,&bd,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&g.timerRead));
-        g.tickMs=1000.0/double(freq);
-    }
+    makeTimer();
     // Depth Anything V2 Small on DirectML, on this queue, reading and writing our buffers directly.
     const auto model=exeDir()/L"models"/kModel;
     OrtSessionOptions* opts=nullptr;
@@ -299,6 +317,37 @@ bool StereoCapture::State::process(Gpu& g,const Job& job,const StereoSettings& c
     const uint32_t plane=g.depthW*g.depthH;
     const auto groups=[](uint32_t n,uint32_t g2){return (n+g2-1)/g2;};
     auto f=[](auto v){return std::bit_cast<float>(v);};
+    if(g.mode2d){
+        // 2D: the picture into the output's format, then into the shared texture Sunshine reads.
+        L->Reset(s.alloc.Get(),nullptr);
+        if(g.timer)L->EndQuery(g.timer.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2*job.slot);
+        pipeline::makeSrv(d,s.color.Get(),s.format,srv(g.flat,2,0));
+        pipeline::makeUav(d,g.sbs.Get(),DXGI_FORMAT_R8G8B8A8_UNORM,srv(g.flat,2,1));
+        st.transition(L.Get(),s.color.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        st.transition(L.Get(),g.sbs.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        {const float c[8]={f(g.eyeW),f(g.eyeH),f(s.hdrMode),0,0,0,0,0};
+         g.flat.bind(L.Get(),c,table(g.flat,2,0),table(g.flat,2,1));L->Dispatch(groups(g.eyeW,16),groups(g.eyeH,8),1);}
+        const uint64_t n=++g.frame;
+        ID3D12Resource* target=g.out[n%kOut].Get();
+        st.transition(L.Get(),g.sbs.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE);
+        st.transition(L.Get(),target,D3D12_RESOURCE_STATE_COPY_DEST);
+        L->CopyResource(target,g.sbs.Get());
+        st.transition(L.Get(),target,D3D12_RESOURCE_STATE_COMMON);
+        st.transition(L.Get(),s.color.Get(),D3D12_RESOURCE_STATE_COMMON);
+        if(g.timer){
+            L->EndQuery(g.timer.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2*job.slot+1);
+            L->ResolveQueryData(g.timer.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2*job.slot,2,g.timerRead.Get(),16*job.slot);
+        }
+        if(FAILED(L->Close())){fail(L"2D: GPU command error","flat list close failed");return false;}
+        g.queue->Wait(job.fence.Get(),job.value); // the presenter's copy into this slot
+        ID3D12CommandList* flatLists[]={L.Get()};g.queue->ExecuteCommandLists(1,flatLists);
+        g.queue->Signal(g.shared.Get(),n);   // Sunshine: frame n is ready in texture n % 3
+        s.done=++ownValue;s.stage=3;
+        g.queue->Signal(own.Get(),s.done);
+        if(++frames%600==0)
+            log::info("stereo",std::format("frames={} dropped={} gpuMs={:.2f} (2D)",frames.load(),dropped.load(),gpuMs.load()));
+        return true;
+    }
 
     // List 1: the frame -> model input and luma.
     L->Reset(s.alloc.Get(),nullptr);
@@ -576,6 +625,12 @@ StereoSettings StereoSettings::load(){
         }
         log::info("stereo",std::format("settings from {}",narrow(path.wstring())));
         break;
+    }
+    // --veyra2d=<fps>: flat 4K passthrough at that rate, whatever stereo.ini says about 3D.
+    if(wchar_t buf[16]{};GetEnvironmentVariableW(L"VEYRA_STEREO_2D",buf,16)>0){
+        out.mode2d=true;out.eyeWidth=3840;out.eyeHeight=2160;
+        out.fps=std::clamp(uint32_t(_wtoi(buf)),1u,240u);
+        log::info("stereo",std::format("2D mode: {}x{} at {} fps",out.eyeWidth,out.eyeHeight,out.fps));
     }
     out.strength=std::clamp(out.strength,0.0f,0.06f);
     out.depthWidth=std::clamp(out.depthWidth,140u,1918u);out.depthHeight=std::clamp(out.depthHeight,140u,1078u);
