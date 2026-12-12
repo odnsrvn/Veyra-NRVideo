@@ -63,9 +63,18 @@ rest of the GPU stays with DLSS 5 neural rendering (NR), which runs before it.
   N = 30 runs DLSS 5 at native 4K; above 30, DLSS frame generation makes N/30 x frames from the
   game's 30 (2x, 3x, 4x) and DLSS 5 runs at 1440p upscaled to 4K (native 4K plus frame generation
   held only 26-27 real frames a second). Set Moonlight to 3840x2160 at N.
-- On a TV instead, `--veyratv=N`: the same picture settings, no Sunshine, and Veyra opens
-  fullscreen on the physically largest screen once the capture runs. Connect the TV to the
-  XG Mobile's HDMI port, so the picture stays on the RTX 5090.
+- On a TV instead, `--veyratv=N`: the same picture settings, no Sunshine. Veyra switches the
+  physically largest screen to 3840x2160 at its highest refresh up to 120 Hz (a temporary mode,
+  restored on exit) and opens fullscreen there once the capture runs. Connect the TV to the
+  XG Mobile's HDMI port (not USB-C, which the AMD iGPU drives at HDMI 2.0 without VRR), so the
+  picture stays on the RTX 5090 with VRR.
+- At 30 (both `--veyra2d=30` and `--veyratv=30`, the highest-quality modes) DLSS 5's optical
+  flow runs at the Quality preset, grid 4: 12-15 ms at native 4K, 29-30 fps. Finer grids do
+  not fit a game frame (grid 2: 37 ms, 18 fps; grid 1: 76 ms, 11 fps). Every other mode uses
+  Balanced (6.6 ms). Native 4K DLSS 5 plus frame generation on the TV overran the frame
+  (flow 13.7 + NR 19.7 ms) and frame generation stopped, so frame generation stays at 1440p.
+- Desktop shortcuts (folder "GTA VI"): GTA VI 3D (`--veyra3d`), GTA VI 4K30 (`--veyra2d=30`),
+  GTA VI TV 4K30 (`--veyratv=30`).
 - Every mode sets DLSS 5 size, frame generation and 60->30 itself, since Veyra keeps settings
   between launches (3D turns frame generation off).
 - Without the switch, `VEYRA_STEREO=1` turns on only the 3D output (`VEYRA_STEREO_2D=N` for flat).
@@ -114,6 +123,8 @@ flat = 0.01,0.76,0.17,0.22   ; up to four x,y,w,h regions kept flat (minimap etc
 | RTX 5090 Laptop (XG Mobile), GTA VI, `--veyra2d=30` (DLSS 5 native 4K) | 30 fps, GPU 25.9 ms, capture to Sunshine ~30 ms p95 |
 | same, `--veyra2d=60/90/120` (DLSS 5 1440p, DLSS FG 2x/3x/4x) | 60/90/120 fps steady, GPU 17 ms, capture to Sunshine ~40/45/47 ms p95 |
 | same, `--veyratv=120` (laptop panel, no TV attached) | 120 fps displayed, present to scanout 5 ms |
+| same, LG TV 4K120 VRR on the 5090's HDMI, `--veyratv=90/120` (DLSS 5 1440p) | 90/120 fps, GPU 46/50 %, 93/101 W, capture to present 46/49 ms p95 |
+| same, `--veyratv=30` (DLSS 5 native 4K, Quality flow) | 29-30 fps, GPU 32.6 ms p95 (flow 13.3, DLSS 5 19.5) |
 | Vision Pro / Moonlight | not yet |
 
 ## Upstream files touched (keep this list complete)

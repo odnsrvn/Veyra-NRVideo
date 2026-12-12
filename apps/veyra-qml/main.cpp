@@ -690,6 +690,21 @@ static void startVeyra3D(veyra::ui::QmlPlayerBridge& b, int flatFps = 0, QQuickW
                 const auto mm = screen->physicalSize();
                 if (mm.width() * mm.height() > area) { area = mm.width() * mm.height(); best = screen; }
             }
+            // The TV at 3840x2160, at its highest refresh up to 120 Hz. CDS_FULLSCREEN makes it a
+            // temporary mode: Windows restores the desktop's own mode when Veyra exits.
+            if (best) {
+                const std::wstring device = best->name().toStdWString();
+                DEVMODEW pick{}; pick.dmSize = sizeof(pick);
+                DEVMODEW mode{}; mode.dmSize = sizeof(mode);
+                for (DWORD k = 0; EnumDisplaySettingsW(device.c_str(), k, &mode); ++k)
+                    if (mode.dmPelsWidth == 3840 && mode.dmPelsHeight == 2160 && mode.dmDisplayFrequency <= 120 &&
+                        mode.dmDisplayFrequency > pick.dmDisplayFrequency) pick = mode;
+                if (pick.dmDisplayFrequency) {
+                    pick.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+                    const LONG r = ChangeDisplaySettingsExW(device.c_str(), &pick, nullptr, CDS_FULLSCREEN, nullptr);
+                    veyra::log::info(tag, std::format("TV mode 3840x2160 at {} Hz result={}", pick.dmDisplayFrequency, r));
+                }
+            }
             QString id;
             if (best) {
                 const auto at = QStringLiteral("(%1, %2)").arg(best->geometry().x()).arg(best->geometry().y());
@@ -714,7 +729,7 @@ static void startVeyra3D(veyra::ui::QmlPlayerBridge& b, int flatFps = 0, QQuickW
             // frame generation: 1440p, upscaled to the 4K output (native 4K NR plus DLSS frame
             // generation held only 26-27 real frames a second).
             constexpr int kNative = 1, kP1440 = 5;   // pipeline::NrSizePolicy::Native, P1440
-            const int size = flatFps == 30 ? kNative : kP1440;
+            const int size = (flatFps == 30 || tv) ? kNative : kP1440;
             if (dlss5 && l.value("sizePolicy").toInt() != size) {
                 const bool set = b.setNrLayerParameter(l.value("index").toInt(), QStringLiteral("sizePolicy"), size);
                 veyra::log::info(tag, std::format("DLSS 5 size policy {} set={}", size, set));
@@ -735,6 +750,17 @@ static void startVeyra3D(veyra::ui::QmlPlayerBridge& b, int flatFps = 0, QQuickW
                 const QString why = cap.value("reason").toString();
                 if (why != last) veyra::log::info(tag, "DLSS 5 not available yet: " + (last = why).toStdString());
             }
+        }
+        // DLSS 5's motion input (NVIDIA optical flow), grid 4. 4K30 (TV and Moonlight), the highest-quality modes:
+        // the Quality preset (12-15 ms at native 4K; holds 29-30 fps, accepted). Finer grids did not
+        // fit a 33 ms game frame (grid 2: 37 ms, 18 fps; grid 1: 76 ms, 11 fps). Elsewhere Balanced
+        // (6.6 ms), which leaves room for frame generation and the 3D stage.
+        const int flow = flatFps == 30 ? 2 : 1;   // engine::FlowQuality::Quality / Balanced
+        if (b.flowQuality() != flow || b.nvidiaFlowGrid() != 4) {
+            b.setFlowQuality(flow);
+            b.setNvidiaFlowGrid(4);
+            veyra::log::info(tag, std::format("optical flow quality {}, grid 4", flow));
+            return;
         }
         // DLSS frame generation: off in 3D (each 3D frame costs a depth pass), else N/30 x.
         {
