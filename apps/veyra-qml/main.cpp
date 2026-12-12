@@ -663,6 +663,62 @@ void __cdecl fatalInvalidParameterHandler(const wchar_t*, const wchar_t*, const 
 }
 } // namespace
 
+// Veyra 3D one-click start (--veyra3d, see docs/STEREO_FORK.md). Turns on the
+// stereo output for Sunshine, keeps one DLSS 5 NR layer on the NVIDIA original
+// runtime, and connects the capture card with Veyra's own low-latency plan. A 2 s
+// tick retries each step until it holds, so the card can be plugged in at any time
+// and a dropped capture reconnects by itself.
+static void startVeyra3D(veyra::ui::QmlPlayerBridge& b) {
+    auto* tick = new QTimer(&b);
+    QObject::connect(tick, &QTimer::timeout, &b, [&b] {
+        // DLSS 5: runtime 3 is "RTX 50 · NVIDIA original" (nvngx_dlssnr.dll).
+        bool nr = false;
+        for (const auto& v : b.nrLayers()) {
+            const auto l = v.toMap();
+            nr = nr || (l.value("enabled").toBool() && l.value("runtime").toInt() == 3);
+        }
+        if (!nr) {
+            const auto cap = b.effectCapabilities().value("nr3").toMap();
+            if (cap.value("available").toBool()) {
+                b.setOpticalFlowChoice(0);   // NVIDIA optical flow: a profile from the AMD iGPU keeps AMD's
+                if (b.nrLayers().isEmpty()) b.addEffect(QStringLiteral("nr"));
+                const int layer = b.nrLayers().isEmpty() ? -1 : b.nrLayers().front().toMap().value("index").toInt();
+                const bool set = layer >= 0 && b.setNrLayerParameter(layer, QStringLiteral("runtime"), 3)
+                                 && b.setAllNrEnabled(true);
+                veyra::log::info("veyra3d", std::format("DLSS 5 layer on={}", set));
+            } else {
+                static QString last;
+                const QString why = cap.value("reason").toString();
+                if (why != last) veyra::log::info("veyra3d", "DLSS 5 not available yet: " + (last = why).toStdString());
+            }
+        }
+        // Capture card: an Elgato first, else the first real (non-virtual) card.
+        if (b.running() || b.openingSource() || b.captureQueryBusy()) return;
+        QString card;
+        for (const auto& v : b.captureDevices()) {
+            const auto d = v.toMap();
+            if (d.value("virtual").toBool()) continue;
+            if (card.isEmpty() || d.value("label").toString().contains(QStringLiteral("Elgato"), Qt::CaseInsensitive))
+                card = d.value("id").toString();
+        }
+        if (card.isEmpty()) { b.refreshCaptureDevices(); return; }
+        if (b.captureDeviceId() != card) { b.setCaptureDeviceId(card); return; }
+        if (b.captureFormatKey().isEmpty()) {
+            QVariantMap pick;
+            for (const auto& v : b.captureAutoAdapt(0).value("plans").toList()) {
+                const auto p = v.toMap();
+                if (!p.value("available").toBool()) continue;
+                if (pick.isEmpty() || p.value("id").toString() == QLatin1String("low-latency")) pick = p;
+            }
+            if (!pick.isEmpty())
+                b.applyCaptureAutoAdapt(pick.value("key").toString(), pick.value("colorSpace").toInt(), pick.value("contentRate").toInt());
+            return;
+        }
+        b.startCaptureSession();
+    });
+    tick->start(2000);
+}
+
 static int runApplication(int argc, char** argv, QString& restartProgram, QStringList& restartArgs) {
     const auto startupOrigin = std::chrono::steady_clock::now();
     const bool updateProbe = argc > 2 && std::strcmp(argv[1], "--portable-update-probe") == 0;
@@ -1180,6 +1236,7 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
     // --exit-after: see the switch table. 0 means "run until closed".
     int exitAfterMs = updateProbe ? 350 : 0;
     QString diagnosticRoot;
+    bool veyra3d = false;
     int diagnosticSeconds = 180;
     for (int i = 1; i < args.size(); ++i) {
         const QString& a = args.at(i);
@@ -1273,6 +1330,8 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
                 veyra::log::info("qml-test", std::format("pref-at {}={}", pkey.toStdString(), pval.toStdString()));
                 bridge.setPreference(pkey, pval);
             });
+        } else if (a == QLatin1String("--veyra3d")) {
+            veyra3d = true;
         } else if (!a.startsWith(QLatin1Char('-'))) {
             openPath = a;
         }
@@ -1305,6 +1364,7 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
         return 1;
     }
     logStartupStage(startupOrigin, "qml-window-ready");
+    if (veyra3d) startVeyra3D(bridge);
     if (testSize.isValid()) window->resize(testSize);
 
     // Fullscreen must own the whole monitor. Without telling the shell, the taskbar
@@ -1780,6 +1840,8 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
 }
 
 int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i)   // --veyra3d: the engine reads VEYRA_STEREO when it starts
+        if (std::strcmp(argv[i], "--veyra3d") == 0) SetEnvironmentVariableW(L"VEYRA_STEREO", L"1");
     if (argc >= 2 && std::strcmp(argv[1], "--gamesub-self-test") == 0)
         return veyra::ui::runGameSubSelfTest(argc, argv);
     if (argc == 2 && std::strcmp(argv[1], "--read-live-captions") == 0)

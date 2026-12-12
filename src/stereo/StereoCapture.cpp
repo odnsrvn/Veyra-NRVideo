@@ -28,7 +28,9 @@ constexpr unsigned kSlots=3;   // frames in flight between the presenter and the
 constexpr unsigned kOut=3;     // shared output textures (Sunshine reads frame n from n % 3)
 constexpr const wchar_t* kOutNames[kOut]={L"VeyraStereoFrame0",L"VeyraStereoFrame1",L"VeyraStereoFrame2"};
 constexpr const wchar_t* kFenceName=L"VeyraStereoFence";
-constexpr const wchar_t* kModel=L"depth_anything_v2_small_fp16.onnx";
+// Depth Anything 3 Mono Large (Apache-2.0), fp16, exported at its native 504x280 by
+// tools/stereo/export_da3mono.py: inverse depth out, same interface as V2 Small before it.
+constexpr const wchar_t* kModel=L"depth_anything_v3_mono_large_fp16_504x280.onnx";
 
 std::filesystem::path exeDir(){
     wchar_t path[32768]{};GetModuleFileNameW(nullptr,path,32768);return std::filesystem::path(path).parent_path();
@@ -132,6 +134,8 @@ struct StereoCapture::State {
     ComPtr<ID3D12Fence> own;  // signalled by the stereo queue as frames finish
     std::array<Slot,kSlots> slots;
     int pending=-1;
+    std::atomic<uint32_t> periodUs{0};             // minimum time between accepted frames (0 = every frame)
+    std::chrono::steady_clock::time_point lastAccepted{};
     // Hand-off to the worker.
     std::mutex jobMutex;std::condition_variable jobWake;std::deque<Job> jobs;bool shutdown=false;
     std::thread worker;
@@ -363,10 +367,11 @@ void StereoCapture::start(const StereoSettings& settings){
     auto& s=*state_;
     {std::lock_guard lock(s.control);s.settings=settings;}
     {std::lock_guard lock(s.textMutex);s.error.clear();}
+    s.periodUs=settings.fps?1000000u/settings.fps:0u;
     s.failed=false;s.armed=true;
     if(!s.worker.joinable())s.worker=std::thread([state=state_]{state->runWorker();});
-    log::info("stereo",std::format("enabled strength={:.3f} convergence={:.3f} eye={}x{} depth={}x{} flat={}",
-        settings.strength,settings.convergence,settings.eyeWidth,settings.eyeHeight,settings.depthWidth,settings.depthHeight,settings.flatCount));
+    log::info("stereo",std::format("enabled strength={:.3f} convergence={:.3f} eye={}x{} depth={}x{} fps={} flat={}",
+        settings.strength,settings.convergence,settings.eyeWidth,settings.eyeHeight,settings.depthWidth,settings.depthHeight,settings.fps,settings.flatCount));
 }
 void StereoCapture::stop(){state_->armed=false;}
 StereoStatus StereoCapture::status()const{
@@ -378,6 +383,10 @@ StereoStatus StereoCapture::status()const{
 bool StereoCapture::record(ID3D12GraphicsCommandList* list,const Frame& frame){
     auto& s=*state_;
     if(!s.armed||s.failed||!list||!frame.texture||s.pending>=0)return false;
+    // Rate cap: take the first frame after each period (newest available, so no added latency);
+    // 10% slack keeps a 30 fps cap from beating against a 60 fps source.
+    const auto now=std::chrono::steady_clock::now();
+    if(const uint32_t period=s.periodUs;period&&now-s.lastAccepted<std::chrono::microseconds(period*9/10))return false;
     ComPtr<ID3D12Device> device;
     if(FAILED(frame.texture->GetDevice(IID_PPV_ARGS(&device))))return false;
     if(s.device&&s.device!=device){
@@ -399,7 +408,7 @@ bool StereoCapture::record(ID3D12GraphicsCommandList* list,const Frame& frame){
         if(!slot.color){++s.dropped;return false;}
         slot.width=frame.width;slot.height=frame.height;slot.format=frame.format;
     }
-    slot.hdrMode=frame.hdrMode;slot.stage=1;
+    slot.hdrMode=frame.hdrMode;slot.stage=1;s.lastAccepted=now;
     D3D12_RESOURCE_BARRIER b[2]{};
     for(auto& x:b){x.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;x.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;}
     b[0].Transition={frame.texture,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE};
@@ -441,6 +450,7 @@ StereoSettings StereoSettings::load(){
             else if(key=="depth_width")v>>out.depthWidth;
             else if(key=="depth_height")v>>out.depthHeight;
             else if(key=="swap_eyes")v>>out.swapEyes;
+            else if(key=="fps")v>>out.fps;
             else if(key=="flat"&&out.flatCount<4){
                 auto& r=out.flat[out.flatCount];char comma;
                 if(v>>r[0]>>comma>>r[1]>>comma>>r[2]>>comma>>r[3])++out.flatCount;

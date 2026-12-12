@@ -13,8 +13,10 @@ frame generation) without changing any upstream pass. The presenter's command li
 the frame into one of three slots. Everything else runs on the stereo stage's own queue and
 worker thread:
 
-1. `StereoPrep`: frame to Depth Anything V2 input (NCHW, normalised) plus a small luma image.
-2. Depth Anything V2 Small (Apache-2.0), fp16, on ONNX Runtime + DirectML, bound to the same queue.
+1. `StereoPrep`: frame to depth-model input (NCHW, normalised) plus a small luma image.
+2. Depth Anything 3 Mono Large (Apache-2.0), fp16 at its native 504x280, on ONNX Runtime + DirectML,
+   bound to the same queue. `tools/stereo/export_da3mono.py` builds it from the official weights
+   (fixed input size; inverse depth out, the same interface Depth Anything V2 had).
 3. `StereoStats`: 2nd/50th/98th percentiles of the model's inverse depth, eased over time, reset at scene cuts.
 4. `StereoDepth`: normalise, dilate near values by one texel (no halos), blend with the previous
    map where the picture is still (no shimmer), follow it where it moves (no ghosting).
@@ -26,11 +28,20 @@ whose value n is the last finished frame, stored in texture `n % 3`. Sunshine's 
 opens them by name, creates a virtual display of the same size on the same GPU, and copies the
 newest frame. Veyra starts Sunshine as a child in a kill-on-close job.
 
+The 3D stage takes at most `fps` frames per second (default 30), always the newest one, so the
+rest of the GPU stays with DLSS 5 neural rendering (NR), which runs before it.
+
 ## Running
 
 - Beside `veyra_qml_ui.exe`: `onnxruntime.dll`, `onnxruntime_providers_shared.dll` (1.24.4),
-  `DirectML.dll` (1.15.4), `models\depth_anything_v2_small_fp16.onnx`, and `sunshine\` (the fork's build).
-- Set `VEYRA_STEREO=1` before starting Veyra (a UI switch is planned).
+  `DirectML.dll` (1.15.4), `models\depth_anything_v3_mono_large_fp16_504x280.onnx`, `sunshine\`
+  (the fork's build), and `runtime\` from the official Veyra release (for the DLSS 5 runtime,
+  `runtime\experimental\nr-original\nvngx_dlssnr.dll`).
+- One click: start `veyra_qml_ui.exe --veyra3d` (a desktop shortcut). It turns the 3D output on,
+  keeps one NR layer on "RTX 50 · NVIDIA original" with NVIDIA optical flow, and connects the
+  capture card (an Elgato first) with Veyra's own low-latency format plan. A 2 s tick retries each
+  step, so the card can be plugged in later and a dropped capture reconnects.
+- Without the switch, `VEYRA_STEREO=1` turns on only the 3D output.
 - Settings: `stereo.ini` beside the executable or in `%LOCALAPPDATA%\Veyra`:
 
 ```ini
@@ -38,8 +49,9 @@ strength = 0.02        ; total disparity, fraction of eye width
 convergence = 0        ; + brings the scene forward
 eye_width = 2560
 eye_height = 1440
-depth_width = 700      ; model input, multiples of 14
-depth_height = 392
+depth_width = 504      ; must match the model's fixed input
+depth_height = 280
+fps = 30               ; 3D output rate (0 = every frame)
 swap_eyes = 0
 flat = 0.01,0.76,0.17,0.22   ; up to four x,y,w,h regions kept flat (minimap etc.)
 ```
@@ -53,7 +65,7 @@ flat = 0.01,0.76,0.17,0.22   ; up to four x,y,w,h regions kept flat (minimap etc
 - `veyra_stereo_testpattern` publishes a known SBS pattern through the same names, to check
   Sunshine, the virtual display and the headset without Veyra. NEAR must float in front.
 
-## Status (2026-12-11)
+## Status (2026-12-12)
 
 | Check | Result |
 | --- | --- |
@@ -63,7 +75,10 @@ flat = 0.01,0.76,0.17,0.22   ; up to four x,y,w,h regions kept flat (minimap etc
 | End to end on the 8060S, 1080p60 file to 5120x1440 SBS | 25 ms GPU per frame (~40 fps) |
 | Depth direction | matches the model (verified by measured disparity) |
 | Virtual display (SudoVDA 1.10.9 from Apollo 0.4.6) | 5120x1440@60, extended right of the other screens, reused across encoder probes and restarts; removed by the driver's watchdog ~25 s after a crash |
-| RTX 5090 (NVENC, DLSS, 60 fps), capture card, Vision Pro | not yet: needs the hardware |
+| RTX 5090 Laptop (XG Mobile, PCIe 4.0 x4), Depth Anything V2 Small, 3D only | 8 ms GPU per frame |
+| Depth Anything 3 Mono Large 504x280 on DirectML, model alone | 20 ms (TensorRT: 17.5 ms, not worth ~1.5 GB of runtime) |
+| Elgato 4K X (2560x1440@60 capture) + DLSS 5 NR + 3D, `--veyra3d` | capture 60 fps, NR 10 ms p95, 3D 28-30 fps into Sunshine |
+| Vision Pro / Moonlight | not yet |
 
 ## Upstream files touched (keep this list complete)
 
@@ -75,6 +90,7 @@ Upstream files changed only to register it:
 | `CMakeLists.txt` | stereo sources, ORT/DirectML include dirs, four `veyra_shader_stereo_*` targets (after `veyra_shader_virtual_camera_nv12`) |
 | `include/veyra/engine/EngineController.h` | include `StereoCapture.h`; `stereo_` member; `outputCaptures_` now fans out to `cameraAndText_` and `stereo_` |
 | `src/engine/EngineController.cpp` | constructor: start `stereo_` when `VEYRA_STEREO` is set |
+| `apps/veyra-qml/main.cpp` | `--veyra3d` switch and `startVeyra3D()` (sets `VEYRA_STEREO`, NR layer, capture card) |
 
 Sunshine fork (`veyra-capture` branch): new `src/platform/windows/display_veyra.cpp`,
 `virtual_display.{h,cpp}`, `third-party/sudovda/*`; one-line edits in `display_base.cpp`

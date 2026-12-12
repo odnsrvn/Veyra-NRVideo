@@ -17,7 +17,8 @@ struct StereoSettings {
     float strength=0.02f;     // total disparity range, fraction of eye width (comfortable: 0.01..0.03)
     float convergence=0.0f;   // added to the scene median depth; + brings the scene forward
     uint32_t eyeWidth=2560,eyeHeight=1440;
-    uint32_t depthWidth=700,depthHeight=392; // model input; multiples of 14
+    uint32_t depthWidth=504,depthHeight=280; // must match the depth model's fixed input size
+    uint32_t fps=30; // 3D output rate; frames in between are skipped, leaving the GPU to NR and decode // model input; multiples of 14
     bool swapEyes=false;
     uint32_t flatCount=0;     // regions kept on the screen plane (HUD, minimap)
     float flat[4][4]{};       // normalised x, y, w, h
