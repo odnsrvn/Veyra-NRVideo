@@ -52,7 +52,9 @@ rest of the GPU stays with DLSS 5 neural rendering (NR), which runs before it.
   (the fork's build), and `runtime\` from the official Veyra release (for the DLSS 5 runtime,
   `runtime\experimental\nr-original\nvngx_dlssnr.dll`).
 - One click: start `veyra_qml_ui.exe --veyra3d` (a desktop shortcut). It turns the 3D output on,
-  keeps one NR layer on "RTX 50 · NVIDIA original" with NVIDIA optical flow, and connects the
+  keeps one NR layer on "RTX 50 · NVIDIA original" at 1440p (the eye size; native 4K left 21 fps
+  with the 3D stage) with NVIDIA optical flow, processes only the game's new frames (60->30, repeats
+  skipped), and connects the
   Elgato capture card only (never a webcam; it waits until the card is connected) in native 4K60 (Veyra's "4K supersample" plan, else its
   low-latency plan); the 3D stage shrinks it to the eye size. Set the PS5 to output 2160p. A 2 s tick retries each
   step, so the card can be plugged in later and a dropped capture reconnects.
@@ -60,7 +62,7 @@ rest of the GPU stays with DLSS 5 neural rendering (NR), which runs before it.
 - Settings: `stereo.ini` beside the executable or in `%LOCALAPPDATA%\Veyra`:
 
 ```ini
-strength = 0.02        ; total disparity, fraction of eye width
+strength = 0.015       ; total disparity, fraction of eye width
 convergence = 0        ; + brings the scene forward
 eye_width = 2560
 eye_height = 1440

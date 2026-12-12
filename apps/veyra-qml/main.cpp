@@ -56,6 +56,7 @@
 #include <memory>
 #include <vector>
 
+#include "veyra/engine/EnhancementSettings.h"
 #include "veyra/Log.h"
 #include "veyra/RuntimePaths.h"
 #include "veyra/engine/EngineController.h"
@@ -675,7 +676,15 @@ static void startVeyra3D(veyra::ui::QmlPlayerBridge& b) {
         bool nr = false;
         for (const auto& v : b.nrLayers()) {
             const auto l = v.toMap();
-            nr = nr || (l.value("enabled").toBool() && l.value("runtime").toInt() == 3);
+            const bool dlss5 = l.value("enabled").toBool() && l.value("runtime").toInt() == 3;
+            // NR at 1440p, the eye size: anything finer is shrunk away by the 3D stage, and
+            // native 4K (3840x2160) left 21 fps with the 3D stage.
+            constexpr int kP1440 = 5;   // pipeline::NrSizePolicy::P1440
+            if (dlss5 && l.value("sizePolicy").toInt() != kP1440) {
+                const bool set = b.setNrLayerParameter(l.value("index").toInt(), QStringLiteral("sizePolicy"), kP1440);
+                veyra::log::info("veyra3d", std::format("DLSS 5 at 1440p set={}", set));
+            }
+            nr = nr || dlss5;
         }
         if (!nr) {
             const auto cap = b.effectCapabilities().value("nr3").toMap();
@@ -725,6 +734,13 @@ static void startVeyra3D(veyra::ui::QmlPlayerBridge& b) {
         if (pick.isEmpty()) return;   // formats not read yet
         if (!pick.value("selected").toBool()) {
             b.applyCaptureAutoAdapt(pick.value("key").toString(), pick.value("colorSpace").toInt(), pick.value("contentRate").toInt());
+            return;
+        }
+        // The game makes 30 frames a second inside a 60 Hz signal: process only the new ones
+        // (60->30, repeats skipped), which halves DLSS 5's work and pays for native 4K.
+        if (b.contentRate() != int(veyra::engine::ContentRate::Capture60To30)) {
+            b.setContentRate(int(veyra::engine::ContentRate::Capture60To30));
+            veyra::log::info("veyra3d", "content rate 60->30 (repeats skipped)");
             return;
         }
         b.startCaptureSession();

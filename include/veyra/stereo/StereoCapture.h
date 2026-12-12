@@ -14,7 +14,7 @@
 namespace veyra::stereo {
 
 struct StereoSettings {
-    float strength=0.02f;     // total disparity range, fraction of eye width (comfortable: 0.01..0.03)
+    float strength=0.015f;    // total disparity range, fraction of eye width (comfortable: 0.01..0.03)
     float convergence=0.0f;   // added to the scene median depth; + brings the scene forward
     uint32_t eyeWidth=2560,eyeHeight=1440;
     uint32_t depthWidth=504,depthHeight=280; // must match the depth model's fixed input size
