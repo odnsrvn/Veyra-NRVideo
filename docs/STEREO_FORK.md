@@ -62,6 +62,11 @@ flat = 0.01,0.76,0.17,0.22   ; up to four x,y,w,h regions kept flat (minimap etc
   textures on AMD (E_INVALIDARG). The warp writes a private texture that is copied in (~0.1 ms).
 - Windows may put a new monitor in Duplicate mode (or leave it off) if that is what it remembers
   for that set of displays. Sunshine then switches Windows to Extend once (`SDC_TOPOLOGY_EXTEND`), which Windows remembers.
+- A 30 fps game captured at 60 fps: Veyra's automatic duplicate removal (on by default) passes
+  only the 30 new frames, so NR and the 3D stage each run 30 times a second.
+- White "DLSSNR ... ON" text in the picture is NVIDIA's DLSS indicator, a driver setting:
+  `HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore` `ShowDlssIndicator` = 0 turns it off
+  (read when NR starts).
 - `veyra_stereo_testpattern` publishes a known SBS pattern through the same names, to check
   Sunshine, the virtual display and the headset without Veyra. NEAR must float in front.
 
