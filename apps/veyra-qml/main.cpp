@@ -22,6 +22,7 @@
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QScreen>
+#include <QtGui/qscreen_platform.h>
 #include <QGuiApplication>
 #include <QSGRendererInterface>
 #include <QKeyEvent>
@@ -667,6 +668,58 @@ void __cdecl fatalInvalidParameterHandler(const wchar_t*, const wchar_t*, const 
 }
 } // namespace
 
+// TV mode: the TV is the physically largest screen (beside a 13" laptop panel).
+static QScreen* veyraTvScreen() {
+    QScreen* best = nullptr;
+    double area = 0;
+    for (auto* screen : QGuiApplication::screens()) {
+        const auto mm = screen->physicalSize();
+        if (mm.width() * mm.height() > area) { area = mm.width() * mm.height(); best = screen; }
+    }
+    return best;
+}
+
+// The screen's Windows device name (\\.\DISPLAYn). QScreen::name() is the monitor's friendly
+// name ("LG TV SSCR2") on Windows, which the display APIs do not accept.
+static std::wstring veyraGdiName(QScreen* screen) {
+    if (!screen) return {};
+    if (auto* native = screen->nativeInterface<QNativeInterface::QWindowsScreen>()) {
+        MONITORINFOEXW info{};
+        info.cbSize = sizeof(info);
+        if (GetMonitorInfoW(native->handle(), &info)) return info.szDevice;
+    }
+    return screen->name().toStdWString();
+}
+
+// Windows HDR for one display (by GDI name, e.g. \\.\DISPLAY2). Reads the current state into
+// *wasOn and switches it to `on`. Windows 11 24H2+ wants SET_HDR_STATE (16); older builds take
+// SET_ADVANCED_COLOR_STATE (10). Local structs: the SDK hides the new ones behind NTDDI_WIN11.
+static bool veyraSetDisplayHdr(const std::wstring& gdiName, bool on, bool* wasOn) {
+    UINT32 pathCount = 0, modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS) return false;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) != ERROR_SUCCESS) return false;
+    for (UINT32 k = 0; k < pathCount; ++k) {
+        const auto& path = paths[k];
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+        source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source), path.sourceInfo.adapterId, path.sourceInfo.id};
+        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS || gdiName != source.viewGdiDeviceName) continue;
+        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO info{};
+        info.header = {DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, sizeof(info), path.targetInfo.adapterId, path.targetInfo.id};
+        if (DisplayConfigGetDeviceInfo(&info.header) != ERROR_SUCCESS || !info.advancedColorSupported) return false;
+        if (wasOn) *wasOn = info.advancedColorEnabled;
+        if (bool(info.advancedColorEnabled) == on) return true;
+        struct { DISPLAYCONFIG_DEVICE_INFO_HEADER header; UINT32 value; } set{};
+        set.header = {DISPLAYCONFIG_DEVICE_INFO_TYPE(16), sizeof(set), path.targetInfo.adapterId, path.targetInfo.id};   // SET_HDR_STATE
+        set.value = on ? 1u : 0u;
+        if (DisplayConfigSetDeviceInfo(&set.header) == ERROR_SUCCESS) return true;
+        set.header.type = DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE;
+        return DisplayConfigSetDeviceInfo(&set.header) == ERROR_SUCCESS;
+    }
+    return false;
+}
+
 // Veyra 3D one-click start (--veyra3d, see docs/STEREO_FORK.md). Turns on the
 // stereo output for Sunshine, keeps one DLSS 5 NR layer on the NVIDIA original
 // runtime, and connects the capture card in 4K (Veyra's supersample plan, else its low-latency plan). A 2 s
@@ -689,31 +742,51 @@ static void startVeyra3D(veyra::ui::QmlPlayerBridge& b, int flatFps = 0, QQuickW
     });
     QObject::connect(tick, &QTimer::timeout, &b, [&b, flatFps, window, tv] {
         const char* tag = tv ? "veyratv" : flatFps ? "veyra2d" : "veyra3d";
+        // TV is HDR: before the capture opens, switch Windows HDR on for the TV and put the window
+        // on it, so the capture takes the 10-bit HDR plan and the picture graph is built for an
+        // HDR display. HDR goes back off on exit if it was off before.
+        static bool tvHdrTried = false;
+        static bool tvHdr = false;
+        if (tv && !tvHdrTried) {
+            tvHdrTried = true;
+            if (QScreen* screen = veyraTvScreen()) {
+                const std::wstring device = veyraGdiName(screen);
+                // The TV at 3840x2160, at its highest refresh up to 120 Hz, before the capture is
+                // planned: Veyra matches the capture size to the screen, so a TV still at 1440p
+                // would get a 1440p capture. CDS_FULLSCREEN makes it a temporary mode: Windows
+                // restores the desktop's own mode when Veyra exits.
+                {
+                    DEVMODEW pick{}; pick.dmSize = sizeof(pick);
+                    DEVMODEW mode{}; mode.dmSize = sizeof(mode);
+                    for (DWORD k = 0; EnumDisplaySettingsW(device.c_str(), k, &mode); ++k)
+                        if (mode.dmPelsWidth == 3840 && mode.dmPelsHeight == 2160 && mode.dmDisplayFrequency <= 120 &&
+                            mode.dmDisplayFrequency > pick.dmDisplayFrequency) pick = mode;
+                    if (pick.dmDisplayFrequency) {
+                        pick.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+                        const LONG r = ChangeDisplaySettingsExW(device.c_str(), &pick, nullptr, CDS_FULLSCREEN, nullptr);
+                        veyra::log::info(tag, std::format("TV mode 3840x2160 at {} Hz result={}", pick.dmDisplayFrequency, r));
+                    }
+                }
+                bool wasOn = false;
+                tvHdr = veyraSetDisplayHdr(device, true, &wasOn);
+                veyra::log::info(tag, std::format("Windows HDR on {}: ok={} wasOn={}", screen->name().toStdString(), tvHdr, wasOn));
+                if (tvHdr && !wasOn)
+                    QObject::connect(qApp, &QCoreApplication::aboutToQuit, [device] {
+                        const bool off = veyraSetDisplayHdr(device, false, nullptr);
+                        veyra::log::info("veyratv", std::format("Windows HDR restored off: {}", off));
+                    });
+                if (window && !b.running()) {
+                    const auto g = screen->availableGeometry();
+                    window->setPosition(g.x() + 40, g.y() + 40);
+                }
+            }
+            return;   // let the display settle into HDR before the capture is planned
+        }
         // TV: once, fullscreen on the biggest screen (the TV beside a 13" laptop panel).
         static bool placed = false;
         if (tv && window && b.running() && !placed) {
             placed = true;
-            QScreen* best = nullptr;
-            double area = 0;
-            for (auto* screen : QGuiApplication::screens()) {
-                const auto mm = screen->physicalSize();
-                if (mm.width() * mm.height() > area) { area = mm.width() * mm.height(); best = screen; }
-            }
-            // The TV at 3840x2160, at its highest refresh up to 120 Hz. CDS_FULLSCREEN makes it a
-            // temporary mode: Windows restores the desktop's own mode when Veyra exits.
-            if (best) {
-                const std::wstring device = best->name().toStdWString();
-                DEVMODEW pick{}; pick.dmSize = sizeof(pick);
-                DEVMODEW mode{}; mode.dmSize = sizeof(mode);
-                for (DWORD k = 0; EnumDisplaySettingsW(device.c_str(), k, &mode); ++k)
-                    if (mode.dmPelsWidth == 3840 && mode.dmPelsHeight == 2160 && mode.dmDisplayFrequency <= 120 &&
-                        mode.dmDisplayFrequency > pick.dmDisplayFrequency) pick = mode;
-                if (pick.dmDisplayFrequency) {
-                    pick.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-                    const LONG r = ChangeDisplaySettingsExW(device.c_str(), &pick, nullptr, CDS_FULLSCREEN, nullptr);
-                    veyra::log::info(tag, std::format("TV mode 3840x2160 at {} Hz result={}", pick.dmDisplayFrequency, r));
-                }
-            }
+            QScreen* best = veyraTvScreen();   // already at 3840x2160 (set before the capture)
             QString id;
             if (best) {
                 const auto at = QStringLiteral("(%1, %2)").arg(best->geometry().x()).arg(best->geometry().y());
@@ -820,27 +893,69 @@ static void startVeyra3D(veyra::ui::QmlPlayerBridge& b, int flatFps = 0, QQuickW
                 return;
             }
         }
+        // TV with Windows HDR on: 4K 30 fps 10-bit, HDR · PQ. The game runs at 30, and over a
+        // 10 Gbps link the card's 10-bit formats stop at 4K30 / 1440p60; Veyra's own HDR plan
+        // would take 1440p60, which is softer on a 4K TV and buys no game frames.
+        bool capture30 = false;
+        if (tv && tvHdr) {
+            QString key;
+            double bestErr = 1e9;
+            for (const auto& v : b.captureFormats()) {
+                const auto f = v.toMap();
+                if (f.value("width").toInt() != 3840 || f.value("height").toInt() != 2160 || f.value("disabled").toBool() ||
+                    f.value("interlaced").toBool() || !f.value("pixel").toString().contains(QStringLiteral("P010"), Qt::CaseInsensitive)) continue;
+                const double err = std::abs(f.value("fps").toDouble() - 30.0);
+                if (err < 0.1 && err < bestErr) { bestErr = err; key = f.value("id").toString(); }
+            }
+            if (key.isEmpty() && !b.captureFormats().isEmpty()) {
+                static bool told = false;
+                if (!told) { told = true; veyra::log::info(tag, "no 4K30 10-bit format on the card: falling back to Veyra's HDR plan"); }
+            }
+            if (!key.isEmpty()) {
+                if (b.captureFormatKey() != key || b.captureColorSpace() != 1) {   // 1: HDR · PQ
+                    veyra::log::info(tag, "capture 3840x2160 30 fps P010, HDR PQ");
+                    b.applyCaptureAutoAdapt(key, 1, int(veyra::engine::ContentRate::Transport));
+                    return;
+                }
+                capture30 = true;
+            }
+        }
         // Format: 4K (shrunk to the eye size later, which is sharper than a smaller capture),
         // else Veyra's low-latency plan, else whatever the card offers.
+        // TV with Windows HDR on: Veyra's HDR plan first (10-bit, HDR · PQ). Its "available" flag
+        // follows a cached display query that may predate the HDR switch, so it is not required.
         QVariantMap pick;
+        if (!capture30) {
         int rank = 0;
         for (const auto& v : b.captureAutoAdapt(0).value("plans").toList()) {
             const auto p = v.toMap();
-            if (!p.value("available").toBool()) continue;
             const QString id = p.value("id").toString();
-            const int r = id == QLatin1String("supersample-4k") ? 3 : id == QLatin1String("low-latency") ? 2 : 1;
+            const bool hdrPlan = tv && tvHdr && id == QLatin1String("hdr");
+            if (!p.value("available").toBool() && !hdrPlan) continue;
+            const int r = hdrPlan ? 4 : id == QLatin1String("supersample-4k") ? 3 : id == QLatin1String("low-latency") ? 2 : 1;
             if (r > rank) { rank = r; pick = p; }
         }
         if (pick.isEmpty()) return;   // formats not read yet
+        if (tv && tvHdr && rank < 4) {
+            static bool told = false;
+            if (!told) { told = true; veyra::log::info(tag, "the capture card offers no 10-bit format: TV stays SDR"); }
+        }
+        if (!pick.value("selected").toBool())
+            veyra::log::info(tag, std::format("capture plan {} format {}", pick.value("id").toString().toStdString(),
+                                              pick.value("format").toString().toStdString()));
         if (!pick.value("selected").toBool()) {
             b.applyCaptureAutoAdapt(pick.value("key").toString(), pick.value("colorSpace").toInt(), pick.value("contentRate").toInt());
             return;
         }
+        }
         // The game makes 30 frames a second inside a 60 Hz signal: process only the new ones
         // (60->30, repeats skipped), which halves DLSS 5's work and pays for native 4K.
-        if (b.contentRate() != int(veyra::engine::ContentRate::Capture60To30)) {
-            b.setContentRate(int(veyra::engine::ContentRate::Capture60To30));
-            veyra::log::info(tag, "content rate 60->30 (repeats skipped)");
+        // A 30 fps capture (TV HDR) already has one frame per game frame: no skipping, or 60->30
+        // would halve it to 15.
+        const int rate = int(capture30 ? veyra::engine::ContentRate::Transport : veyra::engine::ContentRate::Capture60To30);
+        if (b.contentRate() != rate) {
+            b.setContentRate(rate);
+            veyra::log::info(tag, capture30 ? "content rate: every captured frame (30 fps capture)" : "content rate 60->30 (repeats skipped)");
             return;
         }
         b.startCaptureSession();
