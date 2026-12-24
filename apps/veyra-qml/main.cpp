@@ -782,6 +782,21 @@ static void startVeyra3D(veyra::ui::QmlPlayerBridge& b, int flatFps = 0, QQuickW
             }
             return;   // let the display settle into HDR before the capture is planned
         }
+        // Presentation (saved and shared by every mode, so every mode sets it). TV: G-SYNC (VRR),
+        // NVIDIA Reflex (also a 1-frame display queue instead of 3) and the UltraLow latency profile,
+        // so each frame is shown as soon as it is ready. The Sunshine modes keep the defaults.
+        // VRR needs the TV on the RTX 5090's HDMI (XG Mobile); on the AMD iGPU's port it stays off.
+        {
+            const bool vrr = tv;
+            const int reflex = tv && b.nvidiaLowLatencyAvailable() ? 1 : 0;
+            const int profile = tv ? 1 : 0;   // engine::LatencyProfile UltraLow / Balanced
+            if (b.variableRefresh() != vrr || b.nvidiaLowLatency() != reflex || b.latencyProfile() != profile) {
+                b.setVariableRefresh(vrr);
+                b.setNvidiaLowLatency(reflex);
+                b.setLatencyProfile(profile);
+                veyra::log::info(tag, std::format("presentation vrr={} reflex={} latencyProfile={}", vrr, reflex, profile));
+            }
+        }
         // TV: once, fullscreen on the biggest screen (the TV beside a 13" laptop panel).
         static bool placed = false;
         if (tv && window && b.running() && !placed) {
