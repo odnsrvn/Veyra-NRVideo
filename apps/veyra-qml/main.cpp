@@ -816,6 +816,12 @@ static void startVeyra3D(veyra::ui::QmlPlayerBridge& b, int flatFps = 0, QQuickW
                 best ? best->name().toStdString() : std::string("?"), best ? best->refreshRate() : 0.0,
                 best ? best->physicalSize().width() : 0, best ? best->physicalSize().height() : 0, !id.isEmpty()));
         }
+        // A live game never stays paused: a stray click on the picture, Space or a media
+        // play/pause key froze the TV on one frame. Resume at the next tick (2 s).
+        if (b.running() && b.paused()) {
+            b.setPaused(false);
+            veyra::log::info(tag, "paused by a click or key: resumed");
+        }
         // DLSS 5: runtime 3 is "RTX 50 · NVIDIA original" (nvngx_dlssnr.dll).
         bool nr = false;
         for (const auto& v : b.nrLayers()) {
