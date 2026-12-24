@@ -679,6 +679,14 @@ void __cdecl fatalInvalidParameterHandler(const wchar_t*, const wchar_t*, const 
 // largest screen once the capture runs.
 static void startVeyra3D(veyra::ui::QmlPlayerBridge& b, int flatFps = 0, QQuickWindow* window = nullptr, bool tv = false) {
     auto* tick = new QTimer(&b);
+    // On-screen notices (e.g. why a capture start was refused) also go to the log, so an
+    // unattended start that keeps retrying says why.
+    QObject::connect(&b, &veyra::ui::QmlPlayerBridge::notice, &b, [](const QString& text, bool isError) {
+        static QString last;
+        if (text == last) return;
+        last = text;
+        veyra::log::info("veyra3d-notice", std::format("{} {}", isError ? "error" : "info", text.toStdString()));
+    });
     QObject::connect(tick, &QTimer::timeout, &b, [&b, flatFps, window, tv] {
         const char* tag = tv ? "veyratv" : flatFps ? "veyra2d" : "veyra3d";
         // TV: once, fullscreen on the biggest screen (the TV beside a 13" laptop panel).
@@ -796,6 +804,22 @@ static void startVeyra3D(veyra::ui::QmlPlayerBridge& b, int flatFps = 0, QQuickW
         if (waiting) veyra::log::info(tag, "Elgato capture card connected");
         waiting = false;
         if (b.captureDeviceId() != card) { b.setCaptureDeviceId(card); return; }
+        // Audio: 2.2.6 refuses to start while the remembered audio input is gone (its Windows
+        // endpoint id changes when the card is replugged into another port). Pick Veyra's own
+        // Elgato match instead, else the card's embedded audio, so the start never stalls.
+        {
+            bool missing = false, autoMatch = false;
+            for (const auto& v : b.captureAudioInputs()) {
+                const int id = v.toMap().value("id").toInt();
+                if (id == -4) missing = true;                                // "previous audio input disconnected"
+                if (id == std::numeric_limits<int>::min()) autoMatch = true; // "Auto · <matched Elgato audio>"
+            }
+            if (missing) {
+                b.setCaptureAudioChoice(autoMatch ? std::numeric_limits<int>::min() : -2);
+                veyra::log::info(tag, std::format("saved audio input gone: using {}", autoMatch ? "the matched Elgato audio" : "the card's embedded audio"));
+                return;
+            }
+        }
         // Format: 4K (shrunk to the eye size later, which is sharper than a smaller capture),
         // else Veyra's low-latency plan, else whatever the card offers.
         QVariantMap pick;
